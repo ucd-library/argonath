@@ -562,7 +562,7 @@ def test_build_maps_tree_metadata_json_dublin_core_without_a_sidecar(fake_deriva
     monkeypatch.setattr(item_record.items, "resolve_target", lambda target, opts={}: TREE_ITEM)
     metadata_path = f"{TREE_FOLDER}/metadata.json"
     _fs(monkeypatch, exists_paths=(metadata_path,), reads={metadata_path: {
-        "dc": {"title": "Quarter Mile", "description": "A scan"},
+        "oai_dc:dc": {"dc:title": "Quarter Mile", "dc:description": "A scan"},
         "preservica": {"ref": "io-1", "title": "Quarter_Mile", "type": "IO"},
     }})
 

@@ -31,6 +31,10 @@ Rollup: rollups_due() finds collections with item results newer than their
 last ROLLUP_JOB result and nothing left in the queue; rollup() recomputes the
 collection's item count and failed items into its own ROLLUP_JOB result.
 
+Reporting: the schema also defines item_view, job_queue_view and job_result_view
+(plain views joining in item/collection names, ARKs and common config/result
+fields) as Superset datasets; nothing in this module reads them.
+
 Every table name is schema-qualified rather than relying on
 digtk.lib.db.connect()'s search_path.
 """

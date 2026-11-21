@@ -171,3 +171,198 @@ BEGIN
     RETURN v_row;
 END;
 $$ LANGUAGE plpgsql;
+
+-- ---------------------------------------------------------------------------
+-- Lookup indexes by target. The poll/unique indexes above all lead with
+-- job_name, so they can't serve joins, FK cascades (ON DELETE CASCADE from
+-- item/collection) or rollups_due()'s queue check by item_id/collection_id.
+-- The time and status indexes back Superset time-range filters and
+-- single-number panels (queue age, failed/succeeded counts).
+-- ---------------------------------------------------------------------------
+
+CREATE INDEX IF NOT EXISTS job_queue_item_idx
+    ON collection_registry.job_queue (item_id) WHERE item_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS job_queue_collection_idx
+    ON collection_registry.job_queue (collection_id) WHERE collection_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS job_queue_created_at_idx
+    ON collection_registry.job_queue (created_at);
+
+CREATE INDEX IF NOT EXISTS job_result_item_idx
+    ON collection_registry.job_result (item_id) WHERE item_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS job_result_collection_idx
+    ON collection_registry.job_result (collection_id) WHERE collection_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS job_result_updated_at_idx
+    ON collection_registry.job_result (updated_at);
+
+CREATE INDEX IF NOT EXISTS job_result_status_idx
+    ON collection_registry.job_result (job_name, (result->>'status'));
+
+-- ---------------------------------------------------------------------------
+-- Reporting views (Superset datasets). Plain views of joins plus scalar
+-- columns only — no DISTINCT / GROUP BY / window functions — so Postgres can
+-- push Superset's WHERE / LIMIT down into the base tables and their indexes;
+-- aggregation is left to Superset.
+--
+-- Collections are joined through collection_item. An item's name always sits
+-- under its collection key, so in practice each item has exactly one
+-- collection, but the schema allows several: an item in N collections shows
+-- up N times, so count items with COUNT(DISTINCT item_id).
+--
+-- item_subpath is the item's name relative to its collection key (e.g.
+-- "latest/tree/quarter-mile"); NULL for collection-level rows or an item
+-- whose name doesn't sit under the joined collection.
+--
+-- CREATE OR REPLACE VIEW can only append columns; removing, renaming or
+-- retyping one needs a DROP VIEW first.
+-- ---------------------------------------------------------------------------
+
+-- One row per (item, collection) membership; items with no collection get
+-- NULL collection columns. ark is the item's most recently recorded ARK
+-- (same rule as collection_registry.item_ark()).
+CREATE OR REPLACE VIEW collection_registry.item_view AS
+SELECT
+    i.id               AS item_id,
+    i.name             AS item_name,
+    i.created_at       AS item_created_at,
+    i.last_updated_at  AS item_last_updated_at,
+    ark.id_value       AS ark,
+    c.id               AS collection_id,
+    c.name             AS collection_name,
+    c.group_name,
+    c.slug,
+    c.source_type,
+    c.status           AS collection_status,
+    c.workflow_tags,
+    ci.created_at      AS linked_at,
+    CASE WHEN starts_with(i.name, c.name || '/')
+         THEN substr(i.name, length(c.name) + 2) END AS item_subpath
+FROM collection_registry.item i
+LEFT JOIN collection_registry.collection_item ci ON ci.item_id = i.id
+LEFT JOIN collection_registry.collection c ON c.id = ci.collection_id
+LEFT JOIN LATERAL (
+    SELECT ii.id_value
+    FROM collection_registry.item_identifiers ii
+    WHERE ii.item_id = i.id AND ii.id_type = 'ark'
+    ORDER BY ii.created_at DESC, ii.id DESC
+    LIMIT 1
+) ark ON true;
+
+-- One row per pending queue row. Written as a UNION ALL of the item-level
+-- and collection-level branches (rather than joining collection on
+-- COALESCE(q.collection_id, ci.collection_id)) so each branch's joins stay
+-- plain column equalities — a collection_name filter can then drive
+-- collection -> collection_item -> job_queue through indexes. Postgres pushes
+-- outer WHERE clauses into both branches. trigger / batch / force are lifted
+-- out of config (see enqueue_collection()).
+CREATE OR REPLACE VIEW collection_registry.job_queue_view AS
+SELECT
+    q.id,
+    q.job_name,
+    'item'::text       AS target_type,
+    i.id               AS item_id,
+    i.name             AS item_name,
+    c.id               AS collection_id,
+    c.name             AS collection_name,
+    c.group_name,
+    c.slug,
+    c.source_type,
+    q.created_at,
+    now() - q.created_at AS age,
+    q.config,
+    q.config->>'trigger' AS trigger,
+    q.config->>'batch'   AS batch,
+    COALESCE((q.config->>'force')::boolean, false) AS force,
+    CASE WHEN starts_with(i.name, c.name || '/')
+         THEN substr(i.name, length(c.name) + 2) END AS item_subpath
+FROM collection_registry.job_queue q
+JOIN collection_registry.item i ON i.id = q.item_id
+LEFT JOIN collection_registry.collection_item ci ON ci.item_id = q.item_id
+LEFT JOIN collection_registry.collection c ON c.id = ci.collection_id
+UNION ALL
+SELECT
+    q.id,
+    q.job_name,
+    'collection'::text AS target_type,
+    NULL::uuid         AS item_id,
+    NULL::text         AS item_name,
+    c.id               AS collection_id,
+    c.name             AS collection_name,
+    c.group_name,
+    c.slug,
+    c.source_type,
+    q.created_at,
+    now() - q.created_at AS age,
+    q.config,
+    q.config->>'trigger' AS trigger,
+    q.config->>'batch'   AS batch,
+    COALESCE((q.config->>'force')::boolean, false) AS force,
+    NULL::text         AS item_subpath
+FROM collection_registry.job_queue q
+JOIN collection_registry.collection c ON c.id = q.collection_id;
+
+-- One row per job_result row (each job's latest result per target), split
+-- into item / collection branches like job_queue_view. status / error /
+-- run_id / finished_at are lifted out of result (see record_result());
+-- finished_at is only cast when it looks like an ISO timestamp, so one
+-- malformed value can't break the whole view. Collection-level results
+-- (e.g. collection_rollup_job) keep their own fields in result.
+CREATE OR REPLACE VIEW collection_registry.job_result_view AS
+SELECT
+    r.id,
+    r.job_name,
+    'item'::text       AS target_type,
+    i.id               AS item_id,
+    i.name             AS item_name,
+    ark.id_value       AS ark,
+    c.id               AS collection_id,
+    c.name             AS collection_name,
+    c.group_name,
+    c.slug,
+    c.source_type,
+    r.updated_at,
+    r.result,
+    r.result->>'status' AS status,
+    r.result->>'error'  AS error,
+    r.result->>'run_id' AS run_id,
+    CASE WHEN r.result->>'finished_at' ~ '^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}'
+         THEN (r.result->>'finished_at')::timestamptz END AS finished_at,
+    CASE WHEN starts_with(i.name, c.name || '/')
+         THEN substr(i.name, length(c.name) + 2) END AS item_subpath
+FROM collection_registry.job_result r
+JOIN collection_registry.item i ON i.id = r.item_id
+LEFT JOIN collection_registry.collection_item ci ON ci.item_id = r.item_id
+LEFT JOIN collection_registry.collection c ON c.id = ci.collection_id
+LEFT JOIN LATERAL (
+    SELECT ii.id_value
+    FROM collection_registry.item_identifiers ii
+    WHERE ii.item_id = r.item_id AND ii.id_type = 'ark'
+    ORDER BY ii.created_at DESC, ii.id DESC
+    LIMIT 1
+) ark ON true
+UNION ALL
+SELECT
+    r.id,
+    r.job_name,
+    'collection'::text AS target_type,
+    NULL::uuid         AS item_id,
+    NULL::text         AS item_name,
+    NULL::text         AS ark,
+    c.id               AS collection_id,
+    c.name             AS collection_name,
+    c.group_name,
+    c.slug,
+    c.source_type,
+    r.updated_at,
+    r.result,
+    r.result->>'status' AS status,
+    r.result->>'error'  AS error,
+    r.result->>'run_id' AS run_id,
+    CASE WHEN r.result->>'finished_at' ~ '^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}'
+         THEN (r.result->>'finished_at')::timestamptz END AS finished_at,
+    NULL::text         AS item_subpath
+FROM collection_registry.job_result r
+JOIN collection_registry.collection c ON c.id = r.collection_id;

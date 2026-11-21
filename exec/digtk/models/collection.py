@@ -31,7 +31,8 @@ that uses them lives here, alongside the original `add()` upload path:
   purely from what's already in bronze — no network calls. Media files are
   byte-identical copies of by-ref/'s (fixity sidecars excluded), and each
   fragment's raw XML is converted to a plain metadata.json (just its Content,
-  attribute keys stripped — see digtk.lib.preservica.parse_metadata_content()).
+  attribute keys stripped, namespace prefixes kept — see
+  digtk.lib.preservica.parse_metadata_content()).
   `local_to_bronze_tree()` is a debug/dev helper that materializes a local
   directory straight into tree/ only (no by-ref/, since there's no source-system
   ref to key it by) — it shares its tree-building logic with preservica_tree()
@@ -1618,7 +1619,8 @@ def _copy_metadata_to_tree(root, entity_dir, dest_rel, ref, collection, opts={})
     properties (ref/title/description/type — everything in by-ref/'s
     entity.json except the internal metadataFragmentRefs list) under a
     'preservica' key, merged with its descriptive metadata fragment's Content
-    payload (e.g. {'dc': {...}}, '@_' attribute keys stripped — see
+    payload (e.g. {'oai_dc:dc': {'dc:title': ...}}, '@_' attribute keys
+    stripped, namespace prefixes kept — see
     digtk.lib.preservica.parse_metadata_content()) if it has one. A no-op
     (nothing written) only if the entity has neither — in practice every
     entity has its own by-ref/entity.json, so metadata.json is written for

@@ -278,7 +278,7 @@ def test_metadata_for_maps_a_tree_items_metadata_json_dublin_core(monkeypatch):
     metadata_path = "cask:/bronze/preservica/haeger/latest/tree/calera-formatted/metadata.json"
     monkeypatch.setattr(fs, "exists", lambda path: path == metadata_path)
     monkeypatch.setattr(fs, "read", lambda path: json.dumps({
-        "dc": {"title": "Calera", "date": "1973", "creator": "Haeger"},
+        "oai_dc:dc": {"dc:title": "Calera", "dc:date": "1973", "dc:creator": "Haeger"},
         "preservica": {"title": "Calera_Formatted"},
     }).encode())
 

@@ -121,22 +121,67 @@ def test_strip_attributes_leaves_scalars_unchanged():
     assert xml.strip_attributes("plain text") == "plain text"
 
 
+DC_NS = 'xmlns:oai_dc="http://www.openarchives.org/OAI/2.0/oai_dc/" xmlns:dc="http://purl.org/dc/elements/1.1/"'
+
+
 def test_parse_metadata_content_extracts_content_only():
     raw_xml = (
         '<?xml version="1.0"?>'
         '<MetadataResponse><MetadataContainer schemaUri="http://www.openarchives.org/OAI/2.0/oai_dc/">'
-        '<Content><dc><title>T</title></dc></Content></MetadataContainer></MetadataResponse>'
+        f'<Content><oai_dc:dc {DC_NS}><dc:title>T</dc:title></oai_dc:dc></Content>'
+        '</MetadataContainer></MetadataResponse>'
     )
-    assert xml.parse_metadata_content(raw_xml) == {"dc": {"title": "T"}}
+    assert xml.parse_metadata_content(raw_xml) == {"oai_dc:dc": {"dc:title": "T"}}
 
 
 def test_parse_metadata_content_strips_attribute_keys():
     raw_xml = (
         '<MetadataResponse><MetadataContainer schemaUri="http://oai_dc">'
-        '<Content><dc xmlns:xsi="http://x" xsi:foo="bar"><title>T</title></dc></Content>'
+        f'<Content><oai_dc:dc {DC_NS} xmlns:xsi="http://x" xsi:foo="bar"><dc:title>T</dc:title></oai_dc:dc></Content>'
         "</MetadataContainer></MetadataResponse>"
     )
-    assert xml.parse_metadata_content(raw_xml) == {"dc": {"title": "T"}}
+    assert xml.parse_metadata_content(raw_xml) == {"oai_dc:dc": {"dc:title": "T"}}
+
+
+def test_parse_metadata_content_matches_prefixed_envelope():
+    raw_xml = (
+        '<MetadataResponse xmlns="http://preservica.com/EntityAPI/v9.4" xmlns:xip="http://preservica.com/XIP/v9.4">'
+        '<xip:MetadataContainer schemaUri="http://oai_dc"><xip:Ref>r1</xip:Ref>'
+        f'<xip:Content><oai_dc:dc {DC_NS}><dc:title>T</dc:title></oai_dc:dc></xip:Content>'
+        "</xip:MetadataContainer></MetadataResponse>"
+    )
+    assert xml.parse_metadata_content(raw_xml) == {"oai_dc:dc": {"dc:title": "T"}}
+
+
+def test_parse_metadata_content_keeps_non_dc_elements_separate():
+    # Shape Preservica's DC form actually produced: unprefixed elements inherit
+    # the OPEX default namespace and must not merge into dc:* fields.
+    raw_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<MetadataResponse xmlns="http://preservica.com/EntityAPI/v9.4" xmlns:xip="http://preservica.com/XIP/v9.4">'
+        '<xip:MetadataContainer schemaUri="http://www.openarchives.org/OAI/2.0/oai_dc/">'
+        "<xip:Ref>bb49d502</xip:Ref><xip:Entity>d8409c8d</xip:Entity><xip:Content>"
+        '<oai_dc:dc xmlns="http://www.openpreservationexchange.org/opex/v1.2" '
+        'xmlns:oai_dc="http://www.openarchives.org/OAI/2.0/oai_dc/" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        "<dc:title>Jensen Vineyard</dc:title><dc:creator>Haeger, John Winthrop</dc:creator>"
+        "<coverage/><description>test!</description>"
+        "<coverage/><description>test!</description>"
+        "<dc:subject>http://id.worldcat.org/fast/2019959</dc:subject>"
+        "<dc:subject>http://id.worldcat.org/fast/1206014</dc:subject>"
+        "</oai_dc:dc></xip:Content></xip:MetadataContainer></MetadataResponse>"
+    )
+    dc = xml.parse_metadata_content(raw_xml)["oai_dc:dc"]
+    assert dc["dc:title"] == "Jensen Vineyard"
+    assert dc["dc:creator"] == "Haeger, John Winthrop"
+    assert dc["dc:subject"] == ["http://id.worldcat.org/fast/2019959", "http://id.worldcat.org/fast/1206014"]
+    assert "dc:description" not in dc
+    assert dc["description"] == ["test!", "test!"]
+    assert dc["coverage"] == [None, None]
+
+
+def test_parse_metadata_content_rejects_html():
+    with pytest.raises(xml.NonXmlResponseError):
+        xml.parse_metadata_content("<!DOCTYPE html><html><body>405</body></html>")
 
 
 def test_parse_metadata_content_empty_when_no_content():

@@ -8,7 +8,7 @@ ARK = "ark:/87287/d7root"
 ROOT = "cask:/bronze/g/c/latest"
 METADATA = {
     "preservica": {"ref": "abc", "title": "Preservica title", "description": "Preservica description"},
-    "dc": {"title": "Haeger Collection", "description": "Photos.", "subject": ["Aerial photographs"]},
+    "oai_dc:dc": {"dc:title": "Haeger Collection", "dc:description": "Photos.", "dc:subject": ["Aerial photographs"]},
 }
 IDENTIFIERS = [{"type": "ARK", "value": ARK}, {"type": "LocalID", "value": "MC-165"}]
 
