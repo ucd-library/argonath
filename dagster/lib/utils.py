@@ -69,17 +69,17 @@ def sensor_interval(default):
 
 
 def sensor_default_status():
-    """Sensor status on a fresh Dagster instance. Running when
-    ARGONATH_SENSORS_DEFAULT_RUNNING is true (test stacks), else stopped,
-    so production sensors stay off until switched on.
+    """Sensor status on a fresh Dagster instance. Running unless
+    ARGONATH_SENSORS_DEFAULT_RUNNING is false. Only applies to sensors
+    with no saved state; a UI toggle always wins.
 
     :returns: Dagster default sensor status.
     :rtype: dg.DefaultSensorStatus
     """
     raw = os.environ.get("ARGONATH_SENSORS_DEFAULT_RUNNING", "")
-    if raw.strip().lower() in ("1", "true", "yes", "on"):
-        return dg.DefaultSensorStatus.RUNNING
-    return dg.DefaultSensorStatus.STOPPED
+    if raw.strip().lower() in ("0", "false", "no", "off"):
+        return dg.DefaultSensorStatus.STOPPED
+    return dg.DefaultSensorStatus.RUNNING
 
 
 def _digtk_error(last_line):

@@ -13,6 +13,7 @@ and are skipped otherwise. Each test gets freshly created schemas, dropped after
 import os
 
 import psycopg2
+import psycopg2.extras
 import pytest
 
 from digtk.lib import db
@@ -305,3 +306,72 @@ def test_rollups_due_waits_for_the_queue_then_rollup_clears_it(pg, folders):
 def test_rollup_raises_for_an_untracked_collection(pg):
     with pytest.raises(LookupError):
         collection_registry.rollup(KEY)
+
+
+# --- reporting views (Superset) ----------------------------------------------
+
+def _dict_rows(conn, sql, params=()):
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(sql, params)
+        rows = [dict(r) for r in cur.fetchall()]
+    conn.commit()
+    return rows
+
+
+@needs_pg
+def test_item_view_joins_collection_and_latest_ark(pg, folders):
+    folders.update({ITEM_A: "ark:/1/a", ITEM_B: None})
+    collection_registry.enqueue_collection(KEY)
+
+    rows = _dict_rows(pg, "SELECT item_name, item_subpath, ark, collection_name, group_name, slug, source_type "
+                          "FROM collection_registry.item_view ORDER BY item_name")
+    assert rows == [
+        {"item_name": ITEM_A, "item_subpath": "latest/tree/a", "ark": "ark:/1/a", "collection_name": KEY,
+         "group_name": "preservica", "slug": "haeger", "source_type": "unknown"},
+        {"item_name": ITEM_B, "item_subpath": "latest/tree/b", "ark": None, "collection_name": KEY,
+         "group_name": "preservica", "slug": "haeger", "source_type": "unknown"},
+    ]
+
+
+@needs_pg
+def test_job_queue_view_resolves_item_and_collection_targets(pg, folders):
+    folders.update({ITEM_A: "ark:/1/a"})
+    collection_registry.enqueue_collection(KEY, {"batch": "run-1", "force": True})
+    _rows(pg, "INSERT INTO collection_registry.job_queue (collection_id, job_name) "
+              "SELECT id, 'collection_job' FROM collection_registry.collection")
+
+    rows = _dict_rows(pg, "SELECT job_name, target_type, item_name, item_subpath, collection_name, trigger, batch, force "
+                          "FROM collection_registry.job_queue_view ORDER BY target_type")
+    assert rows == [
+        {"job_name": "collection_job", "target_type": "collection", "item_name": None, "item_subpath": None,
+         "collection_name": KEY, "trigger": None, "batch": None, "force": False},
+        {"job_name": "process_item_job", "target_type": "item", "item_name": ITEM_A, "item_subpath": "latest/tree/a",
+         "collection_name": KEY, "trigger": "collection", "batch": "run-1", "force": True},
+    ]
+
+
+@needs_pg
+def test_job_result_view_lifts_result_fields_for_items_and_rollups(pg, folders):
+    folders.update({ITEM_A: "ark:/1/a"})
+    collection_registry.enqueue_collection(KEY)
+    collection_registry.ack([r["id"] for r in collection_registry.pending("process_item_job", 10)])
+    collection_registry.record_result("process_item_job", {"item": ITEM_A, "result": {
+        "status": "failed", "error": "boom", "run_id": "r1", "finished_at": "2026-01-02T03:04:05+00:00",
+    }})
+    collection_registry.rollup(KEY)
+
+    rows = _dict_rows(pg, "SELECT job_name, target_type, item_name, item_subpath, ark, collection_name, status, error, "
+                          "run_id, finished_at IS NOT NULL AS has_finished_at "
+                          "FROM collection_registry.job_result_view ORDER BY target_type")
+    assert rows == [
+        {"job_name": "collection_rollup_job", "target_type": "collection", "item_name": None, "item_subpath": None, "ark": None,
+         "collection_name": KEY, "status": None, "error": None, "run_id": None, "has_finished_at": False},
+        {"job_name": "process_item_job", "target_type": "item", "item_name": ITEM_A, "item_subpath": "latest/tree/a", "ark": "ark:/1/a",
+         "collection_name": KEY, "status": "failed", "error": "boom", "run_id": "r1", "has_finished_at": True},
+    ]
+
+
+@needs_pg
+def test_job_result_view_ignores_a_malformed_finished_at(pg):
+    collection_registry.record_result("process_item_job", {"item": ITEM_A, "result": {"finished_at": "yesterday"}})
+    assert _rows(pg, "SELECT finished_at FROM collection_registry.job_result_view") == [(None,)]

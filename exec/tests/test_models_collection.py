@@ -1615,7 +1615,7 @@ def test_preservica_tree_converts_metadata_and_skips_fixity_files(tmp_path):
     ]}
     client.metadata_fragments["http://x/frag1"] = (
         '<MetadataResponse><MetadataContainer schemaUri="http://oai_dc">'
-        "<Content><dc><title>Old Vines</title></dc></Content></MetadataContainer></MetadataResponse>"
+        "<Content><oai_dc:dc xmlns:oai_dc=\"http://www.openarchives.org/OAI/2.0/oai_dc/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Old Vines</dc:title></oai_dc:dc></Content></MetadataContainer></MetadataResponse>"
     )
     client.children["root-ref"] = [{"ref": "io-1", "title": "Old Vines_New Lands", "type": "IO"}]
     client.identifiers["io-1"] = [{"type": None, "value": "ark:/87287/d7abc123"}]
@@ -1638,7 +1638,7 @@ def test_preservica_tree_converts_metadata_and_skips_fixity_files(tmp_path):
     assert (item_dir / "Preservation" / "page1.tif").read_bytes() == b"tiffbytes"
     assert not (item_dir / "Preservation" / "page1.tif.fixity.json").exists()
     assert _read_json(str(item_dir / "metadata.json")) == {
-        "dc": {"title": "Old Vines"},
+        "oai_dc:dc": {"dc:title": "Old Vines"},
         "preservica": {"ref": "io-1", "title": "Old Vines_New Lands", "description": None, "type": "IO"},
     }
     # Even with an ARK and a descriptive fragment, bronze never gets an
@@ -1654,7 +1654,7 @@ def test_preservica_tree_never_writes_item_jsonld_for_a_folder(tmp_path):
     ]}
     client.metadata_fragments["http://x/frag1"] = (
         '<MetadataResponse><MetadataContainer schemaUri="http://oai_dc">'
-        "<Content><dc><title>Sub Folder</title></dc></Content></MetadataContainer></MetadataResponse>"
+        "<Content><oai_dc:dc xmlns:oai_dc=\"http://www.openarchives.org/OAI/2.0/oai_dc/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Sub Folder</dc:title></oai_dc:dc></Content></MetadataContainer></MetadataResponse>"
     )
     client.children["root-ref"] = [{"ref": "sub-folder", "title": "Sub Folder", "type": "SO"}]
     client.children["sub-folder"] = []
@@ -1676,7 +1676,7 @@ def test_preservica_tree_converts_metadata_for_folders_too(tmp_path):
     ]}
     client.metadata_fragments["http://x/frag1"] = (
         '<MetadataResponse><MetadataContainer schemaUri="http://oai_dc">'
-        "<Content><dc><title>Sub Folder</title></dc></Content></MetadataContainer></MetadataResponse>"
+        "<Content><oai_dc:dc xmlns:oai_dc=\"http://www.openarchives.org/OAI/2.0/oai_dc/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Sub Folder</dc:title></oai_dc:dc></Content></MetadataContainer></MetadataResponse>"
     )
     client.children["root-ref"] = [{"ref": "sub-folder", "title": "Sub Folder", "type": "SO"}]
     client.children["sub-folder"] = []
@@ -1689,7 +1689,7 @@ def test_preservica_tree_converts_metadata_for_folders_too(tmp_path):
 
     folder_dir = tmp_path / "bronze" / "preservica" / "my-collection" / "latest" / "tree" / "sub-folder"
     assert _read_json(str(folder_dir / "metadata.json")) == {
-        "dc": {"title": "Sub Folder"},
+        "oai_dc:dc": {"dc:title": "Sub Folder"},
         "preservica": {"ref": "sub-folder", "title": "Sub Folder", "description": None, "type": "SO"},
     }
 
@@ -1721,7 +1721,7 @@ def test_preservica_tree_writes_root_metadata_json(tmp_path):
     ]}
     client.metadata_fragments["http://x/frag-root"] = (
         '<MetadataResponse><MetadataContainer schemaUri="http://oai_dc">'
-        "<Content><dc><title>My Collection</title></dc></Content></MetadataContainer></MetadataResponse>"
+        "<Content><oai_dc:dc xmlns:oai_dc=\"http://www.openarchives.org/OAI/2.0/oai_dc/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>My Collection</dc:title></oai_dc:dc></Content></MetadataContainer></MetadataResponse>"
     )
     client.children["root-ref"] = []
     client.identifiers["root-ref"] = [{"type": None, "value": "ark:/87287/d7rootark"}]
@@ -1735,7 +1735,7 @@ def test_preservica_tree_writes_root_metadata_json(tmp_path):
     assert count == 0
     root = tmp_path / "bronze" / "preservica" / "my-collection" / "latest"
     assert _read_json(str(root / "tree" / "metadata.json")) == {
-        "dc": {"title": "My Collection"},
+        "oai_dc:dc": {"dc:title": "My Collection"},
         "preservica": {"ref": "root-ref", "title": "My Collection", "description": None, "type": "SO"},
     }
     assert _read_json(str(root / "tree" / "identifiers.json")) == client.identifiers["root-ref"]
