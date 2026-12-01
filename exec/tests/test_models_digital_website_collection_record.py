@@ -8,7 +8,7 @@ ARK = "ark:/87287/d7root"
 ROOT = "cask:/bronze/g/c/latest"
 METADATA = {
     "preservica": {"ref": "abc", "title": "Preservica title", "description": "Preservica description"},
-    "dc": {"title": "Haeger Collection", "description": "Photos.", "subject": ["Aerial photographs"]},
+    "oai_dc:dc": {"dc:title": "Haeger Collection", "dc:description": "Photos.", "dc:subject": ["Aerial photographs"]},
 }
 IDENTIFIERS = [{"type": "ARK", "value": ARK}, {"type": "LocalID", "value": "MC-165"}]
 
@@ -85,4 +85,4 @@ def test_build_requires_a_collection_ark(bronze, writes):
 
 def test_record_path_is_under_the_gold_collection():
     path = collection_record.record_path("c", {"project": "digital-dev"})
-    assert path == "cask:/gold/digital-dev/c/collection.jsonld.json"
+    assert path == "cask:/gold/digital-dev/collections/c/collection.jsonld.json"

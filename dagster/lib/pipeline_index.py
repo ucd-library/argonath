@@ -13,7 +13,7 @@ from dagster import (
 from lib.configs import (
     CaskChangesConfig, DeleteItemIndexConfig, ReindexCollectionConfig, UnpublishCollectionConfig, collections_partitions,
 )
-from lib import collection_state
+from lib import collection_registry
 from lib.fanout_batching import emit, log_batch, relative_id, step_key
 from lib.pipeline_collection import pdc_index_collection
 from lib.utils import celery_job_executor, default_run_config, exec
@@ -36,7 +36,7 @@ def fan_out_reindex_tasks(context: OpExecutionContext, config: ReindexCollection
         missing = set(silver["missing"])
         folders = [f for f in silver["items"] if f not in missing]
         if missing:
-            queued = collection_state.enqueue_items(sorted(missing), {"trigger": "publish"})["enqueued"]
+            queued = collection_registry.enqueue_items(sorted(missing), {"trigger": "publish"})["enqueued"]
             context.log.info(f"{key}: {len(missing)} item(s) missing silver derivatives, {queued} queued for item runs")
     else:
         folders = exec(["digtk", "showcase", "es", "gold-items", key])["items"]
@@ -374,7 +374,10 @@ def remove_collection_gold(context: OpExecutionContext, deleted: dict, config: U
         return
     if silver.get("skipped"):
         raise RuntimeError(f"{key}: gold removed, but silver kept: {silver['skipped']}")
-    context.log.info(f"{key}: removed {len(silver['removed'])} silver folder(s) ({silver['files']} file(s))")
+    context.log.info(
+        f"{key}: removed {len(silver['removed'])} silver folder(s) ({silver['files']} file(s)), "
+        f"pruned {len(silver.get('pruned', []))} empty folder(s)"
+    )
 
 
 @job(partitions_def=collections_partitions, tags={"argonath/kind": "collection-delete"})
@@ -391,8 +394,9 @@ def gold_dcs_delete_collection_index():
     config=default_run_config({"remove_collection_gold": UnpublishCollectionConfig}),
 )
 def gold_dcs_unpublish_collection():
-    """Delete a collection from showcase elastic indexes, and remove the silver and gold data for the collection
-    and its items. Bronze is left alone, and the collection can be reprocessed later, retaining its visiblity settings from Postgres.
+    """Delete a collection from showcase elastic indexes and remove its gold folder. With purge_silver,
+    also delete its silver website derivatives and any silver folders left empty. Bronze is left alone,
+    and the collection can be reprocessed later, retaining its visibility settings from Postgres.
     """
     remove_collection_gold(delete_collection_index())
 
