@@ -8,6 +8,13 @@ a single occurrence stays a scalar/dict — the same ambiguity fast-xml-parser h
 normalized on read via as_list(). Nothing beyond this is reinterpreted: no schema.org
 mapping, no field renaming, no data thrown away. See digtk.models.collection for
 where this is used to build bronze's metadata.json/entity.json/etc.
+
+The one exception is a descriptive metadata fragment's Content payload (see
+parse_metadata_content()), which keeps its namespace prefixes (oai_dc:dc,
+dc:title, ...): a fragment can carry elements from more than one namespace
+under the same local name (e.g. Preservica's DC form writing unprefixed,
+OPEX-namespaced <description> next to dc:description), and stripping prefixes
+there would silently merge non-DC values into Dublin Core.
 """
 import re
 
@@ -59,12 +66,11 @@ def _strip_ns_prefixes(value):
     return value
 
 
-def parse(raw_xml):
-    """Parse an XML string into a plain JSON-serializable dict, one-to-one.
+def _check_xml(raw_xml):
+    """Reject a response body that is empty or an HTML error page rather than XML.
 
     :param str raw_xml: Raw XML response body.
-    :returns: Parsed structure, namespace prefixes stripped.
-    :rtype: dict
+    :returns: None
     :raises NonXmlResponseError: If `raw_xml` is empty, or looks like an HTML
         error page rather than XML.
     """
@@ -76,8 +82,44 @@ def parse(raw_xml):
     if _DOCTYPE_HTML_RE.search(trimmed[:200]) or _HTML_TAG_RE.match(without_decl):
         raise NonXmlResponseError(raw_xml)
 
-    parsed = xmltodict.parse(raw_xml, attr_prefix="@_", dict_constructor=dict)
-    return _strip_ns_prefixes(parsed)
+
+def _parse_raw(raw_xml):
+    """Parse an XML string into a dict with namespace prefixes left as-is.
+
+    :param str raw_xml: Raw XML response body.
+    :returns: Parsed structure, keys exactly as written (e.g. 'xip:Ref', 'dc:title').
+    :rtype: dict
+    :raises NonXmlResponseError: See _check_xml().
+    """
+    _check_xml(raw_xml)
+    return xmltodict.parse(raw_xml, attr_prefix="@_", dict_constructor=dict)
+
+
+def _child_by_local_name(node, name):
+    """Find a child element by local name, ignoring any namespace prefix.
+
+    :param node: A parsed XML element (dict), or anything else.
+    :param str name: Local name to match, e.g. 'Content' matches 'Content' or 'xip:Content'.
+    :returns: The first matching child's value, or None if there is none.
+    """
+    if not isinstance(node, dict):
+        return None
+    for key, value in node.items():
+        if not key.startswith("@_") and _strip_ns_prefix(key) == name:
+            return value
+    return None
+
+
+def parse(raw_xml):
+    """Parse an XML string into a plain JSON-serializable dict, one-to-one.
+
+    :param str raw_xml: Raw XML response body.
+    :returns: Parsed structure, namespace prefixes stripped.
+    :rtype: dict
+    :raises NonXmlResponseError: If `raw_xml` is empty, or looks like an HTML
+        error page rather than XML.
+    """
+    return _strip_ns_prefixes(_parse_raw(raw_xml))
 
 
 def as_list(value):
@@ -143,7 +185,15 @@ def strip_attributes(value):
 
 def parse_metadata_content(raw_xml):
     """Parse a descriptive metadata fragment's raw XML down to just its Content
-    payload (e.g. {'dc': {...}}), with '@_' attribute keys stripped.
+    payload (e.g. {'oai_dc:dc': {'dc:title': ...}}), with '@_' attribute keys
+    stripped and element namespace prefixes kept.
+
+    Unlike parse(), prefixes inside Content are not stripped: elements outside
+    the DC namespace (e.g. an unprefixed <description> inheriting a default
+    OPEX namespace) stay under their own key ('description') rather than
+    merging into 'dc:description'. The surrounding MetadataResponse/
+    MetadataContainer/Content envelope is matched by local name, so either
+    prefixed (xip:Content) or unprefixed envelopes work.
 
     by-ref/ keeps a metadata fragment's raw XML verbatim (see
     digtk.models.collection._fetch_and_write_metadata()); this is only used when
@@ -151,9 +201,12 @@ def parse_metadata_content(raw_xml):
     digtk.models.collection.preservica_tree()).
 
     :param str raw_xml: The fragment's raw XML body (a MetadataResponse envelope).
-    :returns: The fragment's Content, with attribute keys stripped.
+    :returns: The fragment's Content, attribute keys stripped, prefixes kept.
     :rtype: dict
+    :raises NonXmlResponseError: If `raw_xml` is empty or not XML.
     """
-    parsed = parse(raw_xml)
-    container = (parsed.get("MetadataResponse") or {}).get("MetadataContainer") or {}
-    return strip_attributes(container.get("Content") or {})
+    parsed = _parse_raw(raw_xml)
+    response = _child_by_local_name(parsed, "MetadataResponse")
+    container = _child_by_local_name(response, "MetadataContainer")
+    content = _child_by_local_name(container, "Content")
+    return strip_attributes(content) if isinstance(content, dict) else {}
