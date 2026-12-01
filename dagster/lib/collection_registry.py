@@ -1,6 +1,6 @@
 """
-Dagster's side of the collection_state store (see digtk.models.collection_state
-and exec/digtk/sql/collection_state.sql): the job queue, item/collection job
+Dagster's side of the collection_registry store (see digtk.models.collection_registry
+and exec/digtk/sql/collection_registry.sql): the job queue, item/collection job
 results and collection rollups. Every call goes through the digtk CLI (`digtk
 state ...`) via lib.utils.exec(), like every other Dagster/digtk interaction.
 
@@ -60,7 +60,7 @@ def item_result(context, item, status, opts={}):
 
 
 def record_item_result(item, result, opts={}):
-    """Record an item job's result in collection_state. Never raises.
+    """Record an item job's result in collection_registry. Never raises.
 
     :param str item: Item bronze folder path.
     :param dict result: item_result()'s dict.
@@ -79,7 +79,7 @@ def record_item_result(item, result, opts={}):
     try:
         _state(cmd)
     except Exception as e:
-        log.warning(f"collection_state: couldn't record {result['status']} for {item}: {e}")
+        log.warning(f"collection_registry: couldn't record {result['status']} for {item}: {e}")
         return False
     return True
 
@@ -88,13 +88,16 @@ def enqueue_collection(key, opts={}):
     """Queue item runs for a collection (`digtk state enqueue-collection`).
 
     :param str key: Collection key, e.g. "bronze/preservica/haeger".
-    :param dict opts: 'batch' (str, e.g. the launching run id).
+    :param dict opts: 'batch' (str, e.g. the launching run id), 'force'
+        (bool, queue rows that regenerate existing derivatives).
     :returns: {"collection", "items", "added", "removed", "enqueued"}.
     :rtype: dict
     """
     args = ["enqueue-collection", "--collection-key", key]
     if opts.get("batch"):
         args += ["--batch", opts["batch"]]
+    if opts.get("force"):
+        args.append("--force")
     return _state(args)
 
 
@@ -116,16 +119,19 @@ def enqueue_items(paths, opts={}):
     return _state(args)
 
 
-def cask_changes(cursor):
-    """Settled bronze item changes from the CaskFS audit log (`digtk state cask-changes`).
+def cask_changes(cursor, opts={}):
+    """Bronze item changes from the CaskFS audit log (`digtk state cask-changes`).
 
     :param dict|None cursor: The previous result's cursor; None starts at the newest event.
-    :returns: {"process", "reindex", "delete", "collections", "skipped", "deferred", "cursor"}.
+    :param dict opts: 'hold' (collection keys mid-import, their changes wait).
+    :returns: {"process", "reindex", "delete", "cleanup", "collections", "removed", "skipped", "held", "cursor"}.
     :rtype: dict
     """
     args = ["cask-changes"]
     if cursor is not None:
         args += ["--cursor", json.dumps(cursor)]
+    for key in opts.get("hold") or []:
+        args += ["--hold", key]
     return _state(args)
 
 

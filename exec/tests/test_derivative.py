@@ -65,7 +65,7 @@ def test_dest_path_gold_has_no_time_dimension():
     path = derivative.dest_path(
         type="gold", collection="ucd-photos", rel_path="item-1/thumb.jpg", opts={"app": "digital-prod"}
     )
-    assert path == "/gold/digital-prod/ucd-photos/item-1/thumb.jpg"
+    assert path == "/gold/digital-prod/collections/ucd-photos/item-1/thumb.jpg"
 
 
 def test_dest_path_gold_requires_app():
@@ -231,7 +231,7 @@ def test_write_cask_gold_path_has_no_time_segment(fake_fs):
         opts={"app": "digital-prod"},
     )
 
-    assert result["path"] == "cask:/gold/digital-prod/ucd-photos/item-1/thumb.jpg"
+    assert result["path"] == "cask:/gold/digital-prod/collections/ucd-photos/item-1/thumb.jpg"
 
 
 def test_write_cask_workspace_path_has_no_time_segment(fake_fs):

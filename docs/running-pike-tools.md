@@ -86,8 +86,8 @@ full stack yourself instead, see [Local dev environment](#local-dev-environment)
      uv run digtk workspace run cask:/workspace/$USER/<caskfsFolderName> --steps ocr,alt-text,tag-pdf --tables
      ```
 
-   - **Through local Dagster**, the same way as on the VM. Turn on
-     `workspace_partition_sync` under **Automation → Sensors** first. The full
+   - **Through local Dagster**, the same way as on the VM. Make sure
+     `workspace_partition_sync` is running under **Automation → Sensors**. The full
      list of steps and options is in
      [Quick start: argonath VM](#quick-start-argonath-vm), step 3.
 
@@ -247,7 +247,9 @@ folders still goes through the `argo-local-dev` cask environment.
   Staging shells out to `cask cp`.
 - **Imaging tools** are needed if you run digtk on your own machine: `tesseract`,
   ImageMagick, poppler (`pdfinfo`), Ghostscript, and `verapdf` for tag-pdf (or pass
-  `--no-validate`). The worker image already has all of them.
+  `--no-validate`). The worker image already has all of them. Run `digtk doctor check`
+  to see which of these (plus `ffmpeg` and `whisper`, for video/audio/captions) are
+  installed on your machine, with an install link for anything missing.
 
 ## CLI
 
@@ -601,7 +603,7 @@ They were renamed from:
 | `delete_collection_index_job`, `delete_item_index_job` | `gold_dcs_delete_collection_index`, `gold_dcs_delete_item_index` |
 
 Runs from before the rename stay under the old names in **Runs**. Filter by the old
-name to find them, but their re-execute buttons no longer work. The `collection_state`
+name to find them, but their re-execute buttons no longer work. The `collection_registry`
 queue still uses the original keys (`process_item_job`, `collection_rollup_job`).
 
 ### Workspace folders (no ARK)
@@ -620,8 +622,8 @@ queue still uses the original keys (`process_item_job`, `collection_rollup_job`)
 2. **Get a partition.** `workspace_partition_sync` adds a
    `workspace/<user>/<folder>` entry (e.g. `workspace/jdoe/box-12`) to the
    `workspace` partitions every 2 minutes. It also removes entries whose workspace
-   folder is gone. Turn the sensor on under **Automation → Sensors**, because sensors
-   start off. Alternatively, add the partition by hand from the job's partition picker.
+   folder is gone. Sensors start running on a fresh Dagster instance; if it was
+   turned off, turn it back on under **Automation → Sensors**. Alternatively, add the partition by hand from the job's partition picker.
 3. **Run it.** Open `workspace_process` → **Launchpad**.
    1. Pick the partition (e.g. `workspace/jdoe/box-12`) in the **Partition** box at the
       top **first**, because choosing a partition reloads the config editor.
@@ -780,17 +782,11 @@ How `argonath` reaches Dagster:
   anything added with `digtk collection add --root bronze` or `digtk preservica import`.
   Partitions under the older `<group>/<collection>` form aren't removed automatically;
   delete them in the UI once they're no longer needed.
-- **Tools on a bronze item:** `gold_dcs_process_item` has the same step checkboxes and
-  options as `workspace_process` (`split_detect`, `split_apply`, `ocr`, `ocr_correct`,
-  `alt_text`, `figures`, `tag_pdf`, `pdf_build`, all off by default). Set
-  `ops.pdc_plan_item.config.item` to the bronze folder and tick the steps you want. They
-  run next to the showcase derivatives, one step per file, and write to the item's silver
-  folder (`text/`, `accessibility/`, `split-spreads/`). Only Preservation masters are
-  processed when a page also has an Access copy. `pdf_build` runs after the file steps,
-  and alt text is picked up by `build-item`. A failed tool step doesn't stop the item
-  being published; the run fails at the end instead. `ocr_correct` needs `ocr` output,
-  and `split_detect` / `split_apply` are meant to be separate runs with `gutters.json`
-  reviewed in between.
+- **Tools on a bronze item:** `gold_dcs_process_item` only builds the showcase
+  derivatives (including their OCR). It doesn't run the pike tool steps. To run those on
+  an item that has an ARK, use `digtk workspace run <ark> --steps ...` (see "Items that
+  already have an ARK" above). Alt text written that way is picked up by `build-item`
+  the next time the item is processed.
 - **Webapp derivatives for a whole collection:** `gold_dcs_process_collection` queues one
   `gold_dcs_process_item` run per item in the collection's bronze `tree/`, the same path
   `bronze_collection_cask_audit` uses for changed items (see below). The launch run itself
@@ -809,6 +805,14 @@ How `argonath` reaches Dagster:
     `MISSING MEDIA: no image/PDF/video/audio files in bronze latest/tree/<item>/`.
   - **Batching:** `max_steps` on each item run (default from `ItemRunConfig`; `0` turns
     batching off) caps how many derivative steps one item fans out to.
+  - **Skipping existing derivatives:** each derivative step skips outputs an earlier run
+    already published and only builds what's missing (e.g. `page 2: tiled pyramid TIFF
+    already generated, skipping`). A file whose outputs are all there isn't downloaded.
+    New thumbnail widths, audio format or video resolutions count as missing. This also
+    applies to `bronze_collection_cask_audit` runs. To rebuild everything, set `force: true`
+    on the `gold_dcs_process_collection` launchpad (`ops.enqueue_collection_items.config.force`)
+    or on `gold_dcs_process_item` (`ops.pdc_plan_item.config.force`). From the CLI, pass
+    `--force` to `digtk showcase <format> derivatives`.
   - **Failures:** a failed item only fails its own run. Re-run it with
     `gold_dcs_process_item` (set `ops.pdc_plan_item.config.item` to its bronze folder), or
     launch `gold_dcs_process_collection` again. Re-launching replaces rows still waiting in the
@@ -833,12 +837,13 @@ How `argonath` reaches Dagster:
   - **Collection doc:** `pdc_index_collection` then refreshes `itemCount` and the image,
     the same step `gold_dcs_collection_rollup` ends with.
 - **Automatic updates from the CaskFS audit log:** `bronze_collection_cask_audit` (every
-  5 minutes; turn it on in the UI) is the only sensor that reacts to bronze `tree/`
+  minute) is the only sensor that reacts to bronze `tree/`
   changes. It reads `caskfs.audit_log` straight from Postgres for writes, deletes and
-  moves under each active collection's bronze items root. Once an item has had no new
-  events for 5 minutes, the sensor handles it:
+  moves under each active collection's bronze items root. Each changed item is handled
+  on the next tick. A collection's changes wait while it has a
+  `bronze_preservica_import_collection` or `bronze_reconcile_collection` run in flight:
   - **New item, or binaries changed (`process`):** the item is queued in
-    `collection_state.job_queue` (trigger `cask-audit`). `item_queue` launches one
+    `collection_registry.job_queue` (trigger `cask-audit`). `item_queue` launches one
     `gold_dcs_process_item` run per item, at most `ARGONATH_MAX_ITEM_RUNS_IN_FLIGHT` (default
     20) at a time. Each run fans out its own files: derivatives, finalize, `build-item`,
     then the ES upsert. Once a collection's queue is empty and none of its item runs are
@@ -869,8 +874,10 @@ How `argonath` reaches Dagster:
     `gold_dcs_process_item` and `gold_dcs_collection_rollup` can also be launched by hand.
 - **Items removed by a Preservica sync:** when a synced folder (SO) no longer lists a
   child that Preservica knew about (it has a `by-ref/` entry), the tree rebuild deletes
-  that child's `tree/` entry. `by-ref/` is kept. `bronze_collection_cask_audit` then sees the
-  delete and removes its ES docs.
+  that child's `tree/` entry, then its `by-ref/` folder (for a subfolder, every `by-ref/`
+  folder under it). A child that another folder's `children.json` still lists has moved,
+  so its `by-ref/` is kept. `bronze_collection_cask_audit` then sees the delete and removes
+  its ES docs.
   - To remove an item, remove it in Preservica and sync its parent folder. In the
     launchpad, `preservica_changed` names the parent with `type: SO`, not the item.
   - Items added directly in bronze `tree/` (no `by-ref/` entry yet) are never deleted by a
@@ -890,7 +897,8 @@ How `argonath` reaches Dagster:
   they finish.
   `gold_dcs_unpublish_collection` deletes the collection from ES, then deletes its gold
   folder. With `purge_silver` it also deletes the items' silver website derivatives
-  (`public-frontend-derivatives/`, `captions/`, `ocr/`); other silver work is kept. Silver is
+  (`public-frontend-derivatives/`, `captions/`, `ocr/`), then any silver folders left with no
+  files (the collection's whole silver folder when nothing else is there); other silver work is kept. Silver is
   shared by every gold project, so the purge is refused (and the run fails after removing gold)
   while another project still has the collection. Publishing again regenerates the purged
   derivatives through item runs. Bronze and

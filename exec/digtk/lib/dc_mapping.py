@@ -8,13 +8,18 @@ superseded here by digtk's own bronze pipeline and digtk.lib.schema's JSON-LD
 shape — see digtk.models.collection for where this module's output actually
 gets used).
 
-Operates on the {'dc': {...}} shape digtk.lib.preservica.xml.parse_metadata_content()
-already produces from a Preservica metadata fragment's raw XML — no network calls,
-no XML parsing of its own.
+Operates on the {'oai_dc:dc': {'dc:title': ...}} shape
+digtk.lib.preservica.xml.parse_metadata_content() already produces from a
+Preservica metadata fragment's raw XML — no network calls, no XML parsing of its
+own. Only 'dc:'-prefixed elements are read; elements from other namespaces in the
+same fragment (e.g. an unprefixed, OPEX-namespaced 'description') are ignored.
 """
 import re
 
 from digtk.lib import preservica
+
+DC_ROOT = "oai_dc:dc"
+DC_PREFIX = "dc:"
 
 _DATE_RE = {
     "date": re.compile(r"^\d{4}-\d{2}-\d{2}$"),
@@ -54,6 +59,15 @@ def is_uri(value):
     return isinstance(value, str) and bool(re.match(r"^https?://", value))
 
 
+def _dc_field(name):
+    """
+    :param str name: Dublin Core element local name, e.g. 'title'.
+    :returns: The prefixed key it is stored under, e.g. 'dc:title'.
+    :rtype: str
+    """
+    return f"{DC_PREFIX}{name}"
+
+
 def extract_dublin_core(content):
     """Extract Dublin Core fields from a parsed metadata fragment's Content payload.
 
@@ -64,19 +78,19 @@ def extract_dublin_core(content):
     reads, and refuses more than one fragment per entity outright).
 
     :param dict content: digtk.lib.preservica.xml.parse_metadata_content()'s
-        return, e.g. {"dc": {...}}.
+        return, e.g. {"oai_dc:dc": {"dc:title": ...}}.
     :returns: {"title", "description", "creator", "date", "rights",
         "subjects": list[str], "publisher"} — all keys present, values None
         (or [] for "subjects") if absent from the fragment.
     :rtype: dict
     """
-    dc = content.get("dc") or {}
+    dc = content.get(DC_ROOT) or {}
 
     def first_text(field):
-        values = preservica.as_list(dc.get(field))
+        values = preservica.as_list(dc.get(_dc_field(field)))
         return preservica.text_of(values[0]) if values else None
 
-    subjects = [t for t in (preservica.text_of(v) for v in preservica.as_list(dc.get("subject"))) if t]
+    subjects = [t for t in (preservica.text_of(v) for v in preservica.as_list(dc.get(_dc_field("subject")))) if t]
 
     return {
         "title": first_text("title"),

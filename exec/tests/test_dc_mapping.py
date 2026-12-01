@@ -4,7 +4,7 @@ ARK = "ark:/87287/d7abc1234"
 
 
 def dc_content(**fields):
-    return {"dc": fields}
+    return {"oai_dc:dc": {f"dc:{k}": v for k, v in fields.items()}}
 
 
 # --- typed_date_literal() ----------------------------------------------------
@@ -75,7 +75,7 @@ def test_extract_dublin_core_handles_single_subject_not_as_list():
 
 
 def test_extract_dublin_core_all_fields_absent():
-    dc = dc_mapping.extract_dublin_core({"dc": {}})
+    dc = dc_mapping.extract_dublin_core({"oai_dc:dc": {}})
     assert dc == {
         "title": None, "description": None, "creator": None, "date": None,
         "rights": None, "subjects": [], "publisher": None,
@@ -86,6 +86,20 @@ def test_extract_dublin_core_no_dc_key_at_all():
     dc = dc_mapping.extract_dublin_core({})
     assert dc["title"] is None
     assert dc["subjects"] == []
+
+
+def test_extract_dublin_core_ignores_unprefixed_non_dc_elements():
+    # Preservica's DC form writes unprefixed (OPEX-namespaced) elements next to
+    # dc:* ones; only dc:-prefixed elements are Dublin Core.
+    content = {"oai_dc:dc": {"dc:title": "Jensen Vineyard", "description": ["test!", "test!"], "title": "not dc"}}
+    dc = dc_mapping.extract_dublin_core(content)
+    assert dc["title"] == "Jensen Vineyard"
+    assert dc["description"] is None
+
+
+def test_extract_dublin_core_ignores_legacy_unprefixed_dc_key():
+    dc = dc_mapping.extract_dublin_core({"dc": {"title": "Old"}})
+    assert dc["title"] is None
 
 
 def test_extract_dublin_core_reads_text_from_attributed_node():
