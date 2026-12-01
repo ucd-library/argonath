@@ -25,6 +25,7 @@ import dagster as dg
 
 from lib import collection_registry
 from lib.configs import CaskChangesConfig, collections_partitions
+from lib.pipeline_collection import _IN_FLIGHT
 from lib.pipeline_index import gold_dcs_apply_cask_changes
 from lib.utils import default_run_config, exec, sensor_default_status, sensor_interval
 
@@ -218,9 +219,34 @@ def _ensure_partitions(context, keys):
     return missing
 
 
+# Jobs that write a collection's bronze, and their ops.
+_IMPORT_JOBS = ("bronze_preservica_import_collection", "bronze_reconcile_collection")
+_IMPORT_OPS = ("preservica_import_collection", "reconcile_collection_items", "rebuild_collection_tree")
+
+
+def _importing_collections(context):
+    """Collection keys with an import or reconcile run in flight.
+    Their audit events wait until bronze, manifest and tree are complete.
+
+    :param context: Dagster sensor evaluation context.
+    :returns: Keys, e.g. {"bronze/preservica/haeger"}.
+    :rtype: set[str]
+    """
+    keys = set()
+    for job_name in _IMPORT_JOBS:
+        runs = context.instance.get_runs(dg.RunsFilter(job_name=job_name, statuses=_IN_FLIGHT))
+        for run in runs:
+            ops = (run.run_config or {}).get("ops", {})
+            for op_name in _IMPORT_OPS:
+                config = (ops.get(op_name) or {}).get("config") or {}
+                if config.get("collection"):
+                    keys.add(f"bronze/{config.get('group', 'preservica')}/{config['collection']}")
+    return keys
+
+
 @dg.sensor(
     job=gold_dcs_apply_cask_changes,
-    minimum_interval_seconds=sensor_interval(300),
+    minimum_interval_seconds=sensor_interval(60),
     default_status=sensor_default_status(),
     description=(
         "Listens for changes to the CaskFS audit log and builds silver level derivatives and gold level "
@@ -230,15 +256,17 @@ def _ensure_partitions(context, keys):
     ),
 )
 def bronze_collection_cask_audit(context: dg.SensorEvaluationContext):
-    """Act on settled bronze item changes from the CaskFS audit log.
+    """Act on bronze item changes from the CaskFS audit log.
     Items to process are queued for item_queue's gold_dcs_process_item runs.
     Other changes get one gold_dcs_apply_cask_changes run per collection.
-    Missing collection partitions are created for both.
+    Missing collection partitions are created for both. Collections mid-import
+    are held until their import run ends.
 
     :param context: Dagster sensor evaluation context.
     """
     cursor = json.loads(context.cursor) if context.cursor else None
-    result = collection_registry.cask_changes(cursor)
+    importing = _importing_collections(context)
+    result = collection_registry.cask_changes(cursor, {"hold": sorted(importing)})
     if cursor is None:
         context.update_cursor(json.dumps(result["cursor"]))
         return dg.SkipReason(f"Starting at audit event {result['cursor']['after']}")
@@ -247,6 +275,9 @@ def bronze_collection_cask_audit(context: dg.SensorEvaluationContext):
         context.log.info(f"[{skipped['folder']}] skipped: {skipped['reason']}")
     for key in result.get("removed", []):
         context.log.info(f"[{key}] skipped: collection removed from bronze")
+    held = result.get("held", [])
+    for key in held:
+        context.log.info(f"[{key}] held: import run in flight")
 
     # Before the cursor moves, so failures retry.
     queued = 0
@@ -278,5 +309,8 @@ def bronze_collection_cask_audit(context: dg.SensorEvaluationContext):
 
     context.update_cursor(json.dumps(result["cursor"]))
     if not requests:
-        return dg.SkipReason(f"{queued} item(s) queued, {result['deferred']} change(s) still settling")
+        parts = [f"{queued} item(s) queued"] if queued else []
+        if held:
+            parts.append(f"{len(held)} collection(s) importing")
+        return dg.SkipReason(", ".join(parts) or "No changes")
     return requests

@@ -86,8 +86,8 @@ full stack yourself instead, see [Local dev environment](#local-dev-environment)
      uv run digtk workspace run cask:/workspace/$USER/<caskfsFolderName> --steps ocr,alt-text,tag-pdf --tables
      ```
 
-   - **Through local Dagster**, the same way as on the VM. Turn on
-     `workspace_partition_sync` under **Automation → Sensors** first. The full
+   - **Through local Dagster**, the same way as on the VM. Make sure
+     `workspace_partition_sync` is running under **Automation → Sensors**. The full
      list of steps and options is in
      [Quick start: argonath VM](#quick-start-argonath-vm), step 3.
 
@@ -622,8 +622,8 @@ queue still uses the original keys (`process_item_job`, `collection_rollup_job`)
 2. **Get a partition.** `workspace_partition_sync` adds a
    `workspace/<user>/<folder>` entry (e.g. `workspace/jdoe/box-12`) to the
    `workspace` partitions every 2 minutes. It also removes entries whose workspace
-   folder is gone. Turn the sensor on under **Automation → Sensors**, because sensors
-   start off. Alternatively, add the partition by hand from the job's partition picker.
+   folder is gone. Sensors start running on a fresh Dagster instance; if it was
+   turned off, turn it back on under **Automation → Sensors**. Alternatively, add the partition by hand from the job's partition picker.
 3. **Run it.** Open `workspace_process` → **Launchpad**.
    1. Pick the partition (e.g. `workspace/jdoe/box-12`) in the **Partition** box at the
       top **first**, because choosing a partition reloads the config editor.
@@ -837,10 +837,11 @@ How `argonath` reaches Dagster:
   - **Collection doc:** `pdc_index_collection` then refreshes `itemCount` and the image,
     the same step `gold_dcs_collection_rollup` ends with.
 - **Automatic updates from the CaskFS audit log:** `bronze_collection_cask_audit` (every
-  5 minutes; turn it on in the UI) is the only sensor that reacts to bronze `tree/`
+  minute) is the only sensor that reacts to bronze `tree/`
   changes. It reads `caskfs.audit_log` straight from Postgres for writes, deletes and
-  moves under each active collection's bronze items root. Once an item has had no new
-  events for 5 minutes, the sensor handles it:
+  moves under each active collection's bronze items root. Each changed item is handled
+  on the next tick. A collection's changes wait while it has a
+  `bronze_preservica_import_collection` or `bronze_reconcile_collection` run in flight:
   - **New item, or binaries changed (`process`):** the item is queued in
     `collection_registry.job_queue` (trigger `cask-audit`). `item_queue` launches one
     `gold_dcs_process_item` run per item, at most `ARGONATH_MAX_ITEM_RUNS_IN_FLIGHT` (default

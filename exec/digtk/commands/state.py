@@ -8,7 +8,7 @@ Subcommands:
   enqueue-collection — queue an item run for every item in a collection's bronze
                        tree/
   enqueue-items      — queue an item run for specific item folders
-  cask-changes       — settled bronze item changes from the CaskFS audit log
+  cask-changes       — bronze item changes from the CaskFS audit log
   pending            — list the oldest queued rows for a job (doesn't remove them)
   ack                — remove queued rows once their runs were submitted
   result             — record a job's latest result for an item or a collection
@@ -91,16 +91,18 @@ def enqueue_items(
 @app.command("cask-changes")
 def cask_changes_cmd(
     cursor: Annotated[str | None, typer.Option(help="Cursor JSON from the previous call; omit to start now.")] = None,
-    settle_seconds: Annotated[int, typer.Option(help="Quiet time before an item is acted on.")] = cask_changes.DEFAULT_SETTLE_SECONDS,
     limit: Annotated[int, typer.Option(help="Most audit rows to read.")] = 5000,
+    hold: Annotated[list[str] | None, typer.Option(
+        help="Collection key to hold (mid-import), e.g. bronze/preservica/haeger. Repeatable.",
+    )] = None,
 ):
-    """List settled bronze item changes from the CaskFS audit log. Read-only;
+    """List bronze item changes from the CaskFS audit log. Read-only;
     with no cursor it returns a starting cursor at the newest event."""
     try:
         if cursor is None:
             utils.result({"status": "success", "process": [], "reindex": {}, "delete": {}, "cleanup": {}, "collections": [],
-                          "removed": [], "skipped": [], "deferred": 0, "cursor": cask_changes.start_cursor()})
-        result = cask_changes.changes(json.loads(cursor), {"settle_seconds": settle_seconds, "limit": limit})
+                          "removed": [], "skipped": [], "held": [], "cursor": cask_changes.start_cursor()})
+        result = cask_changes.changes(json.loads(cursor), {"hold": set(hold or []), "limit": limit})
         reindex = sum(len(v) for v in result["reindex"].values())
         delete = sum(len(v) for v in result["delete"].values())
         cleanup = sum(len(v) for v in result["cleanup"].values())
@@ -108,7 +110,7 @@ def cask_changes_cmd(
             f"{len(result['process'])} to process, {reindex} to reindex, {delete} to delete, "
             f"{cleanup} to clean up, "
             f"{len(result['collections'])} collection(s), {len(result['removed'])} collection(s) removed, "
-            f"{result['deferred']} deferred"
+            f"{len(result['held'])} collection(s) held"
         )
         utils.result({"status": "success", **result})
     except _ERRORS as e:
