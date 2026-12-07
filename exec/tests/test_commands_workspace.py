@@ -99,3 +99,51 @@ def test_items_with_files_lists_each_items_files(monkeypatch):
 
     assert result.exit_code == 0
     assert last_json_line(result.output) == {"status": "success", "items": listing}
+
+
+def test_remediate_passes_paths_steps_and_tool_options(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(workspace_model, "remediate_file",
+                        lambda source, dest, opts={}: seen.update(source=source, dest=dest, opts=opts)
+                        or {"status": "success"})
+
+    result = runner.invoke(app, [
+        "workspace", "remediate", "cask:/a/in.pdf", "cask:/a/out.pdf",
+        "--doc-lang", "es", "--no-validate", "--mode", "rebuild", "--keep-scratch",
+        "--reporting-job-id", "run-1",
+    ])
+
+    assert result.exit_code == 0, result.output
+    assert seen["source"] == "cask:/a/in.pdf"
+    assert seen["dest"] == "cask:/a/out.pdf"
+    assert seen["opts"]["steps"] == ["alt-text", "tag-pdf"]
+    assert seen["opts"]["keep_scratch"] is True
+    assert seen["opts"]["reporting_job_id"] == "run-1"
+    tag_opts = seen["opts"]["step_opts"]["tag-pdf"]
+    assert tag_opts["lang"] == "es"
+    assert tag_opts["validate"] is False
+    assert tag_opts["mode"] == "rebuild"
+
+
+def test_remediate_accepts_the_dagster_option_args(monkeypatch):
+    """The Dagster op passes lib.tool_steps.option_args(); every flag must parse."""
+    monkeypatch.setattr(workspace_model, "remediate_file", lambda source, dest, opts={}: {"status": "success"})
+    result = runner.invoke(app, [
+        "workspace", "remediate", "cask:/a/in.pdf", "cask:/a/out.pdf", "--steps", "alt-text,tag-pdf",
+        "--max-px", "1400", "--lang", "eng", "--psm", "1", "--oem", "3", "--no-vision",
+        "--max-alt-chars", "150", "--doc-lang", "en-US", "--no-tables", "--no-strict", "--no-paragraphs",
+        "--no-reuse-ocr", "--no-correct", "--mode", "auto", "--no-figures", "--geometry", "tesseract",
+        "--embed-fonts", "--lookahead", "40", "--min-conf", "0.0", "--validate",
+        "--collection-context", "x", "--want-description", "--long", "--ocr-enhance", "auto",
+        "--ocr-text-pages", "--skip-existing", "--reporting-job-id", "r", "--reporting-collection", "c",
+    ])
+    assert result.exit_code == 0, result.output
+
+
+def test_remediate_routes_errors_through_utils_error(monkeypatch):
+    def boom(source, dest, opts={}):
+        raise ValueError("input and output must both be cask:/ paths")
+    monkeypatch.setattr(workspace_model, "remediate_file", boom)
+    result = runner.invoke(app, ["workspace", "remediate", "/x.pdf", "cask:/y.pdf"])
+    assert result.exit_code != 0
+    assert "cask:/ paths" in result.output

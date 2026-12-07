@@ -342,3 +342,111 @@ def test_list_items_lists_each_folders_image_and_pdf_files(monkeypatch):
         {"item": "cask:/workspace/jdoe/box-12/source", "files": ["cover.jpg"]},
         {"item": "cask:/workspace/jdoe/box-12/source/folder-3", "files": ["a.pdf", "p1.tif"]},
     ]
+
+
+def test_list_folders_skips_reserved_scratch_users(monkeypatch):
+    monkeypatch.setattr(fs, "ls", _fake_ls({
+        "cask:/workspace": [("jdoe", "directory"), ("_scratch", "directory")],
+        "cask:/workspace/jdoe": [("box-12", "directory")],
+        "cask:/workspace/jdoe/box-12": [("source", "directory")],
+        "cask:/workspace/_scratch": [("run-1", "directory")],
+        "cask:/workspace/_scratch/run-1": [("source", "directory")],
+    }))
+
+    assert [f["key"] for f in workspace.list_folders()] == ["workspace/jdoe/box-12"]
+
+
+@pytest.fixture
+def remediation(monkeypatch):
+    """Stub fs and run() for remediate_file(); returns the recorded calls."""
+    calls = {"copy": [], "link": [], "delete": [], "run": []}
+    monkeypatch.setattr(fs, "copy", lambda src, dest, opts={}: calls["copy"].append((src, dest, opts)))
+    monkeypatch.setattr(fs, "add_derivative_link",
+                        lambda path, source, opts={}: calls["link"].append((path, source, opts)))
+    monkeypatch.setattr(fs, "delete", lambda path, opts={}: calls["delete"].append((path, opts)))
+    calls["result"] = {"status": "success", "items": [{"item": "x", "ark": None, "steps": {
+        "alt-text": {"status": "success"},
+        "tag-pdf": {"status": "success", "pdfs": {"report.pdf": {
+            "path": "cask:/workspace/_scratch/run-1/derivatives/accessibility/report.pdf/tagged.pdf",
+            "compliant": True, "passed_rules": 106, "failed_rules": 0, "mode": "inplace", "pages": 3,
+        }}},
+    }}]}
+
+    def fake_run(target, opts={}):
+        calls["run"].append((target, opts))
+        if isinstance(calls["result"], Exception):
+            raise calls["result"]
+        return calls["result"]
+    monkeypatch.setattr(workspace, "run", fake_run)
+    return calls
+
+
+def test_remediate_file_runs_in_scratch_and_copies_out(remediation):
+    result = workspace.remediate_file(
+        "cask:/bronze/g/c/report.pdf", "cask:/workspace/jdoe/r/output/report.pdf",
+        {"reporting_job_id": "run-1", "step_opts": {"tag-pdf": {"lang": "es"}}},
+    )
+
+    scratch = "cask:/workspace/_scratch/run-1"
+    assert remediation["copy"][0] == ("cask:/bronze/g/c/report.pdf", f"{scratch}/source/report.pdf", {"replace": True})
+    target, opts = remediation["run"][0]
+    assert target == scratch
+    assert opts["steps"] == ["alt-text", "tag-pdf"]
+    assert opts["files"] == ["report.pdf"]
+    assert opts["step_opts"] == {"tag-pdf": {"lang": "es"}}
+    assert opts["reporting_job_id"] == "run-1"
+    assert remediation["copy"][1] == (
+        f"{scratch}/derivatives/accessibility/report.pdf/tagged.pdf", "cask:/workspace/jdoe/r/output/report.pdf",
+        {"replace": True},
+    )
+    assert remediation["link"] == [("cask:/workspace/jdoe/r/output/report.pdf", "cask:/bronze/g/c/report.pdf",
+                                    {"relation": accessibility.TAGGED_PDF_LINK_RELATION})]
+    assert remediation["delete"] == [(scratch, {"directory": True})]
+    assert result == {
+        "status": "success", "input": "cask:/bronze/g/c/report.pdf",
+        "output": "cask:/workspace/jdoe/r/output/report.pdf", "scratch": scratch,
+        "compliant": True, "passed_rules": 106, "failed_rules": 0, "mode": "inplace",
+        "steps": {"alt-text": "success", "tag-pdf": "success"},
+    }
+
+
+def test_remediate_file_cleans_up_when_tag_pdf_fails(remediation):
+    remediation["result"]["items"][0]["steps"]["tag-pdf"] = {"status": "error", "error": "veraPDF crashed"}
+
+    with pytest.raises(RuntimeError, match="veraPDF crashed"):
+        workspace.remediate_file("cask:/a/in.pdf", "cask:/a/out.pdf", {"job_id": "j1"})
+
+    assert len(remediation["copy"]) == 1  # nothing copied out
+    assert remediation["link"] == []
+    assert remediation["delete"] == [("cask:/workspace/_scratch/j1", {"directory": True})]
+
+
+def test_remediate_file_cleans_up_when_run_raises_and_can_keep_scratch(remediation):
+    remediation["result"] = RuntimeError("every step failed")
+    with pytest.raises(RuntimeError, match="every step failed"):
+        workspace.remediate_file("cask:/a/in.pdf", "cask:/a/out.pdf", {"job_id": "j1"})
+    assert remediation["delete"] == [("cask:/workspace/_scratch/j1", {"directory": True})]
+
+    with pytest.raises(RuntimeError):
+        workspace.remediate_file("cask:/a/in.pdf", "cask:/a/out.pdf", {"job_id": "j2", "keep_scratch": True})
+    assert len(remediation["delete"]) == 1
+
+
+def test_remediate_file_requires_a_tagged_pdf(remediation):
+    remediation["result"]["items"][0]["steps"]["tag-pdf"] = {"skipped": "no pdf binaries"}
+    with pytest.raises(RuntimeError, match="no tagged PDF"):
+        workspace.remediate_file("cask:/a/in.pdf", "cask:/a/out.pdf", {"job_id": "j1"})
+
+
+@pytest.mark.parametrize("source,dest,opts", [
+    ("/local/in.pdf", "cask:/a/out.pdf", {}),
+    ("cask:/a/in.pdf", "/local/out.pdf", {}),
+    ("cask:/a/in.tif", "cask:/a/out.pdf", {}),
+    ("cask:/a/in.pdf", "cask:/a/out", {}),
+    ("cask:/a/in.pdf", "cask:/a/in.pdf", {}),
+    ("cask:/a/in.pdf", "cask:/a/out.pdf", {"steps": ["alt-text"]}),
+])
+def test_remediate_file_rejects_bad_input(remediation, source, dest, opts):
+    with pytest.raises(ValueError):
+        workspace.remediate_file(source, dest, opts)
+    assert remediation["copy"] == [] and remediation["run"] == []

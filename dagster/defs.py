@@ -28,6 +28,8 @@ Submodule layout (all files live alongside this one in dagster/):
                             and gold_dcs_delete_item_index
   lib/collection_registry.py — the collection_registry queue/results store, via
                                `digtk state` (see digtk.models.collection_registry)
+  lib/pipeline_remediation.py — workspace_pdf_remediation, one PDF in, one tagged
+                            PDF out, for on-demand one-offs (see its own docstring)
 
 Note: Dagster inserts this file's parent directory into sys.path when loading
 via python_file in workspace.yaml, so sibling-module imports work without
@@ -52,6 +54,7 @@ from lib.sensors import (
     workspace_partition_sync,
 )
 from lib.pipeline_workspace import workspace_process
+from lib.pipeline_remediation import workspace_pdf_remediation
 from lib.pipeline_item import gold_dcs_process_item, process_item_failure
 from lib.pipeline_collection import (
     gold_dcs_process_collection,
@@ -77,6 +80,7 @@ defs = dg.Definitions(
         bronze_reconcile_collection,
         gold_dcs_process_collection,
         workspace_process,
+        workspace_pdf_remediation,
         gold_dcs_process_item,
         gold_dcs_collection_rollup,
         gold_dcs_reindex_collection,

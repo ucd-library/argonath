@@ -19,7 +19,7 @@ PG_PORT=${CASKFS_PG_PORT:-5432}
 PG_USER=${POSTGRES_USER:-postgres}
 PG_DATABASE=${CASKFS_PG_DATABASE:-postgres}
 AUTO_PATH_RULES=${AUTO_PATH_RULES:-/opt/argonath/cask/auto-path-rules.json}
-SERVICE_ADMIN_USERS="dagster dcs-gateway"
+SERVICE_ADMIN_USERS="dagster dcs-gateway bridge"
 
 export PGPASSWORD=${POSTGRES_PASSWORD:-$CASKFS_PG_PASSWORD}
 

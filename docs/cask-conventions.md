@@ -637,6 +637,17 @@ No time dimension and no sidecars. Outputs follow "Root-Level Tool Outputs" abov
 Workspace folders are what Dagster's `workspace` partitions list (`workspace/[username]/[folder]`).
 A workspace folder isn't necessarily a collection: it can be part of one, or span several.
 
+Usernames starting with `_` are reserved for system scratch space and are never listed as
+workspace folders (so never become partitions). `/workspace/_scratch/[job id]/` is where
+`digtk workspace remediate` (Dagster's `workspace_pdf_remediation`) runs the tools on a copy of
+one PDF; it is deleted when the command finishes.
+
+The bridge service (`services/bridge`) keeps each request in the requesting user's
+workspace as `remediation-[YYYYMMDDTHHMMSS]-[rand]/`, with `request.json` (client, context,
+files, run ids, `expiresAt`), the uploaded PDFs in `input/` and the tagged PDFs in `output/`.
+It has no `source/` directory, so it isn't a workspace folder in the sense above. These folders
+are temporary: the `bridge-cleanup` CronJob deletes them once they expire.
+
 ## Multi-Part Items
 
 Multi-part items (books, documents) follow the same pattern under a `parts/`

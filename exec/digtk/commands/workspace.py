@@ -9,8 +9,9 @@ Subcommands:
   add      — stage a local folder into a workspace folder
   ls       — list workspace folders
   items    — list the item directories under a workspace path
-  run      — run one or more tool steps over a folder, workspace path, or ARK
-  pull     — download a CaskFS directory (e.g. review sheets) to local disk
+  run       — run one or more tool steps over a folder, workspace path, or ARK
+  remediate — make one CaskFS PDF accessible, writing the tagged PDF to another CaskFS path
+  pull      — download a CaskFS directory (e.g. review sheets) to local disk
 """
 import subprocess
 from typing import Annotated
@@ -101,6 +102,48 @@ def items_cmd(
         utils.error(str(e))
 
 
+def _split_steps(steps):
+    """
+    :param str steps: Comma-separated step names.
+    :returns: The names, stripped, empty ones dropped.
+    :rtype: list[str]
+    """
+    return [s.strip() for s in steps.split(",") if s.strip()]
+
+
+def _step_opts(o):
+    """workspace.run()'s step_opts from the tool options `run` and `remediate` share.
+
+    :param dict o: The command's arguments (its locals()).
+    :returns: {step: opts}.
+    :rtype: dict
+    """
+    tag_opts = {
+        "lang": o["doc_lang"], "tables": o["tables"], "strict": o["strict"], "lookahead": o["lookahead"],
+        "paragraphs": o["paragraphs"], "reuse_ocr": o["reuse_ocr"], "correct": o["correct"],
+        "min_conf": o["min_conf"], "validate": o["validate"], "enhance": o["ocr_enhance"],
+        "skip_existing": o["skip_existing"], "figures": o["figures"], "geometry": o["geometry"],
+    }
+    return {
+        "split-detect": {"max_px": o["max_px"]},
+        "ocr": {
+            "lang": o["lang"], "psm": o["psm"], "oem": o["oem"], "vision": o["vision"],
+            "enhance": o["ocr_enhance"], "skip_existing": o["skip_existing"],
+            "ocr_text_pages": o["ocr_text_pages"],
+        },
+        "alt-text": {
+            "collection_context": o["collection_context"],
+            "want_description": o["want_description"],
+            "want_long": o["want_long"],
+            "max_alt_chars": o["max_alt_chars"],
+            "skip_existing": o["skip_existing"],
+        },
+        "figures": {"collection_context": o["collection_context"], "max_alt_chars": o["max_alt_chars"]},
+        "pdf-build": tag_opts,
+        "tag-pdf": {**tag_opts, "mode": o["mode"], "embed_fonts": o["embed_fonts"]},
+    }
+
+
 @app.command()
 def run(
     target: TargetArgument,
@@ -152,34 +195,73 @@ def run(
     cask:/workspace/... path, or an ARK. A step that doesn't apply to an
     item (e.g. tag-pdf on a folder of images) is skipped for that item.
     """
-    tag_opts = {
-        "lang": doc_lang, "tables": tables, "strict": strict, "lookahead": lookahead,
-        "paragraphs": paragraphs, "reuse_ocr": reuse_ocr, "correct": correct,
-        "min_conf": min_conf, "validate": validate, "enhance": ocr_enhance,
-        "skip_existing": skip_existing, "figures": figures, "geometry": geometry,
-    }
     try:
         utils.result(workspace.run(target, opts={
-            "steps": [s.strip() for s in steps.split(",") if s.strip()],
-            "step_opts": {
-                "split-detect": {"max_px": max_px},
-                "ocr": {
-                    "lang": lang, "psm": psm, "oem": oem, "vision": vision, "enhance": ocr_enhance,
-                    "skip_existing": skip_existing, "ocr_text_pages": ocr_text_pages,
-                },
-                "alt-text": {
-                    "collection_context": collection_context,
-                    "want_description": want_description,
-                    "want_long": want_long,
-                    "max_alt_chars": max_alt_chars,
-                    "skip_existing": skip_existing,
-                },
-                "figures": {"collection_context": collection_context, "max_alt_chars": max_alt_chars},
-                "pdf-build": tag_opts,
-                "tag-pdf": {**tag_opts, "mode": mode, "embed_fonts": embed_fonts},
-            },
+            "steps": _split_steps(steps),
+            "step_opts": _step_opts(locals()),
             "files": file or [],
             "folder": folder, "username": user,
+            "reporting_job_id": reporting_job_id, "reporting_collection": reporting_collection,
+        }))
+    except _ERRORS as e:
+        utils.error(str(e))
+
+
+@app.command()
+def remediate(
+    input_pdf: Annotated[str, typer.Argument(metavar="INPUT", help="cask:/ path of the PDF to remediate.")],
+    output_pdf: Annotated[str, typer.Argument(metavar="OUTPUT", help="cask:/ path to write the tagged PDF to.")],
+    steps: Annotated[str, typer.Option(
+        help="Comma-separated steps to run; must include tag-pdf. "
+             f"Any of: {','.join(s for s in workspace.STEP_ORDER if s not in workspace.FOLDER_STEPS)}.",
+    )] = ",".join(workspace.REMEDIATE_STEPS),
+    keep_scratch: Annotated[bool, typer.Option(
+        help="Keep the scratch folder (/workspace/_scratch/<job id>) for debugging.",
+    )] = False,
+    max_px: SplitMaxPxOption = CONFIG["split"]["max_px"],
+    lang: OcrLangOption = CONFIG["ocr"]["lang"],
+    psm: OcrPsmOption = CONFIG["ocr"]["psm"],
+    oem: OcrOemOption = CONFIG["ocr"]["oem"],
+    vision: Annotated[bool, typer.Option(help="ocr: also run Qwen vision OCR for the transcript.")] = True,
+    ocr_enhance: OcrEnhanceOption = None,
+    collection_context: Annotated[str, typer.Option(help="alt-text: collection-specific prompt context.")] = "",
+    want_description: AltWantDescriptionOption = CONFIG["alt"]["want_description"],
+    want_long: AltWantLongOption = CONFIG["alt"]["want_long"],
+    max_alt_chars: AltMaxCharsOption = CONFIG["alt"]["max_chars"],
+    doc_lang: Annotated[str, typer.Option(help="tag-pdf: document language (BCP-47, e.g. en-US).")] = "en-US",
+    tables: Annotated[bool, typer.Option(help="tag-pdf: vision layout pass to tag data tables.")] = False,
+    strict: Annotated[bool, typer.Option(help="tag-pdf: demote unmatched lines to artifacts.")] = False,
+    paragraphs: Annotated[bool, typer.Option(help="tag-pdf: one paragraph per layout text block.")] = False,
+    reuse_ocr: Annotated[bool, typer.Option(help="tag-pdf: reuse the ocr step's word boxes when they match.")] = True,
+    correct: Annotated[bool, typer.Option(help="tag-pdf: fix text-layer spelling from the vision transcript.")] = False,
+    skip_existing: SkipExistingOption = False,
+    mode: TagModeOption = "auto",
+    embed_fonts: EmbedFontsOption = True,
+    ocr_text_pages: OcrTextPagesOption = False,
+    figures: FiguresOption = False,
+    geometry: GeometryOption = "tesseract",
+    lookahead: Annotated[int, typer.Option(
+        help="tag-pdf: how far a layout block may match past the cursor.",
+    )] = CONFIG["accessibility"]["tag_lookahead"],
+    min_conf: Annotated[float, typer.Option(
+        "--min-conf", help="tag-pdf: drop hOCR words below this confidence (0-100) from the text layer.",
+    )] = CONFIG["accessibility"]["min_word_confidence"],
+    validate: Annotated[bool, typer.Option(help="tag-pdf: run veraPDF on the tagged PDF.")] = True,
+    reporting_job_id: ReportingJobIdOption = None,
+    reporting_collection: ReportingCollectionOption = None,
+):
+    """Make one CaskFS PDF accessible and write the tagged PDF to OUTPUT.
+
+    Copies INPUT into a scratch workspace folder, runs the steps there (alt
+    text and tag-pdf by default: OCR text layer, PDF/UA-1 tags, veraPDF
+    check), copies the tagged PDF to OUTPUT with lineage back to INPUT, and
+    deletes the scratch folder. The result includes the veraPDF outcome.
+    """
+    try:
+        utils.result(workspace.remediate_file(input_pdf, output_pdf, opts={
+            "steps": _split_steps(steps),
+            "step_opts": _step_opts(locals()),
+            "keep_scratch": keep_scratch,
             "reporting_job_id": reporting_job_id, "reporting_collection": reporting_collection,
         }))
     except _ERRORS as e:
