@@ -382,7 +382,7 @@ def silver(monkeypatch):
         f"cask:{item}/doc": [_Entry("ocr", f"{item}/doc/ocr", "directory")],
         f"cask:{item}/doc/ocr": [_Entry("p.djvu", f"{item}/doc/ocr/p.djvu", "file")],
     }
-    state = {"exists": set(), "deleted": [], "tree": tree}
+    state = {"exists": {"cask:/bronze/g/c"}, "deleted": [], "tree": tree}
 
     def fake_ls(path, opts={}):
         if path not in tree:
@@ -414,6 +414,23 @@ def test_remove_collection_silver_deletes_only_website_dirs(silver):
     ]
     assert result["files"] == 3 and result["skipped"] is None
     assert result["pruned"] == [f"{item}/doc"]
+    assert f"{item}/text" in silver["tree"]
+
+
+def test_remove_collection_silver_walks_silver_when_bronze_is_gone(silver, monkeypatch):
+    silver["exists"].discard("cask:/bronze/g/c")
+
+    def no_bronze(name, opts={}):
+        raise FileNotFoundError("bronze is gone")
+    monkeypatch.setattr(collection_index.collection_model, "list_item_folders", no_bronze)
+
+    result = collection_index.remove_collection_silver("bronze/g/c")
+
+    item = "cask:/silver/g/c/latest/tree/a"
+    assert silver["deleted"] == [
+        f"{item}/public-frontend-derivatives", f"{item}/ocr", f"{item}/doc/ocr", f"{item}/doc",
+    ]
+    assert result["files"] == 3
     assert f"{item}/text" in silver["tree"]
 
 

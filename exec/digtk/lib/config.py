@@ -189,6 +189,7 @@ SHOWCASE_ES_INDEX_ENV = "SHOWCASE_ES_INDEX"
 SHOWCASE_ES_PAGE_SEARCH_INDEX_ENV = "SHOWCASE_ES_PAGE_SEARCH_INDEX"
 SHOWCASE_ES_COLLECTION_INDEX_ENV = "SHOWCASE_ES_COLLECTION_INDEX"
 SHOWCASE_PUBLISH_TAG_ENV = "DIGTK_SHOWCASE_PUBLISH_TAG"
+SHOWCASE_ES_SCHEMA_MODELS_ENV = "DIGTK_SHOWCASE_ES_SCHEMA_MODELS"
 
 # The shared postgres instance's default 'postgres' database — same one
 # cask/anduin-gateway connect to (distinct from CONFIG["postgres"]'s own
@@ -315,6 +316,7 @@ SETTINGS = [
     {"dotpath": "showcase.es_page_search_index", "env": SHOWCASE_ES_PAGE_SEARCH_INDEX_ENV, "cast": str, "secret": False},
     {"dotpath": "showcase.es_collection_index", "env": SHOWCASE_ES_COLLECTION_INDEX_ENV, "cast": str, "secret": False},
     {"dotpath": "showcase.publish_tag", "env": SHOWCASE_PUBLISH_TAG_ENV, "cast": str, "secret": False},
+    {"dotpath": "showcase.es_schema_models", "env": SHOWCASE_ES_SCHEMA_MODELS_ENV, "cast": str, "secret": False},
     {"dotpath": "ocr.orientation_word_count_threshold", "env": OCR_ORIENTATION_WORD_COUNT_THRESHOLD_ENV, "cast": int, "secret": False},
     {"dotpath": "ocr.orientation_word_confidence_threshold", "env": OCR_ORIENTATION_WORD_CONFIDENCE_THRESHOLD_ENV, "cast": float, "secret": False},
     {"dotpath": "ocr.orientation_angle_threshold", "env": OCR_ORIENTATION_ANGLE_THRESHOLD_ENV, "cast": float, "secret": False},
@@ -635,6 +637,10 @@ CONFIG = {
         # tagged collections get gold/showcase work from the cask-audit sensor.
         # Empty (default) means no gate: every registered collection is processed.
         "publish_tag": _env(SHOWCASE_PUBLISH_TAG_ENV, ""),
+        # Comma-separated showcase ES models that `digtk showcase es-schema`
+        # versions together. Each has <model>-read/-write aliases and a
+        # <model> index template the website registers.
+        "es_schema_models": _env(SHOWCASE_ES_SCHEMA_MODELS_ENV, "application,collection,item,page-search"),
     },
     "postgres": {
         # argonath's own app-level schema (collection registry, etc.) — the shared
