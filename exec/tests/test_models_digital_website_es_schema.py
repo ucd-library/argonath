@@ -260,6 +260,16 @@ def test_delete_indexes_requires_something(opts):
         es_schema.delete_indexes(opts)
 
 
+def test_state_refreshes_model_indexes_before_counting(monkeypatch, opts):
+    indexes, aliases = migrating()
+    fake = FakeEs(indexes, aliases)
+    fake.install(monkeypatch)
+
+    es_schema.state(opts)
+
+    assert ("refresh", "item-*,collection-*") in fake.calls
+
+
 def test_state_report_shows_aliases_then_every_index(monkeypatch, opts):
     indexes, aliases = migrating()
     indexes["item-1796318256761"] = {"version": None, "docs": 18}

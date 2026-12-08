@@ -54,11 +54,15 @@ def index_name(model, version):
 def state(opts={}):
     """Indexes and aliases belonging to the showcase models.
 
+    Refreshes the indexes first: unsearched ones skip refreshes, so their doc counts lag.
+
     :param dict opts: models() and showcase_es_admin opts.
     :returns: {indexes: [...], aliases: {alias: [index]}}
     :rtype: dict
     """
-    prefixes = tuple(f"{m}-" for m in models(opts))
+    names = models(opts)
+    prefixes = tuple(f"{m}-" for m in names)
+    es.refresh(",".join(f"{m}-*" for m in names), opts)
     full = es.get_state(opts)
     return {
         "indexes": [i for i in full["indexes"] if i["index"].startswith(prefixes)],
