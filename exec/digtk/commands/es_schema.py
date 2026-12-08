@@ -1,5 +1,5 @@
 """
-digtk showcase es-schema — manage the showcase's versioned Elasticsearch indexes
+digtk showcase es (schema commands) — manage the showcase's versioned Elasticsearch indexes
 directly against Elasticsearch (see digtk.models.digital_website.es_schema).
 
 Every model shares one schema version, given on the command line; indexes are
@@ -19,10 +19,9 @@ from typing import Annotated, List, Optional
 
 import typer
 
+from digtk.commands.es import app
 from digtk.lib import utils
 from digtk.models.digital_website import es_schema
-
-app = typer.Typer(help="Showcase Elasticsearch schema/alias commands.", no_args_is_help=True)
 
 _ERRORS = (RuntimeError, ValueError)
 

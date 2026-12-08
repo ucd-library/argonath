@@ -13,7 +13,7 @@ def last_json_line(output):
 
 
 def invoke(*args):
-    return runner.invoke(app, ["--output", "json", "showcase", "es-schema", *args])
+    return runner.invoke(app, ["--output", "json", "showcase", "es", *args])
 
 
 def test_state_returns_webapp_result(monkeypatch):

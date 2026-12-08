@@ -637,7 +637,7 @@ CONFIG = {
         # tagged collections get gold/showcase work from the cask-audit sensor.
         # Empty (default) means no gate: every registered collection is processed.
         "publish_tag": _env(SHOWCASE_PUBLISH_TAG_ENV, ""),
-        # Comma-separated showcase ES models that `digtk showcase es-schema`
+        # Comma-separated showcase ES models that `digtk showcase es`'s schema commands
         # versions together. Each has <model>-read/-write aliases and a
         # <model> index template the website registers.
         "es_schema_models": _env(SHOWCASE_ES_SCHEMA_MODELS_ENV, "application,collection,item,page-search"),

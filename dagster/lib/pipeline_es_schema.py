@@ -5,7 +5,7 @@ list index state, and delete old indexes.
 
 Every showcase ES model shares one schema version, chosen in the job config;
 indexes are named <model>-<version>. The website reads <model>-read and digtk
-writes <model>-write. Each op runs `digtk showcase es-schema` through
+writes <model>-write. Each op runs `digtk showcase es` through
 lib.utils.exec(), which talks to Elasticsearch directly. Mappings come from the
 website's <model> index templates, so deploy it with the new mappings first.
 
@@ -48,7 +48,7 @@ def es_writes_paused(instance, opts={}):
     pointing write back, clears the pause.
 
     :param instance: Dagster instance.
-    :param dict opts: 'state' (callable returning `es-schema state` output, for tests).
+    :param dict opts: 'state' (callable returning `es state` output, for tests).
     :returns: A skip reason, or None when writes may go ahead.
     :rtype: str|None
     """
@@ -73,18 +73,18 @@ def es_writes_paused(instance, opts={}):
 
 
 def _es_schema_state():
-    """Current alias state from `digtk showcase es-schema state`.
+    """Current alias state from `digtk showcase es state`.
 
     :returns: The command's result.
     :rtype: dict
     """
-    return exec(["digtk", "showcase", "es-schema", "state"])
+    return exec(["digtk", "showcase", "es", "state"])
 
 
 def split_aliases(aliases):
     """Models whose read and write aliases point at different indexes.
 
-    :param dict aliases: {alias: [index]}, as in `es-schema state`.
+    :param dict aliases: {alias: [index]}, as in `es state`.
     :returns: Sorted model names.
     :rtype: list
     """
@@ -137,7 +137,7 @@ def wait_for_writers(context, opts={}):
 @op
 def es_schema_create_indexes(context: OpExecutionContext, config: EsSchemaCreateWriteIndexConfig) -> dict:
     """Wait for in-flight ES writer runs, then create <model>-<version> for
-    every model (`digtk showcase es-schema create-indexes`).
+    every model (`digtk showcase es create-indexes`).
 
     :param context: Dagster op execution context.
     :param config: EsSchemaCreateWriteIndexConfig.
@@ -148,7 +148,7 @@ def es_schema_create_indexes(context: OpExecutionContext, config: EsSchemaCreate
     if not config.schema_version:
         raise ValueError("schema_version is required, e.g. 2.0.0")
     wait_for_writers(context, {"timeout": config.wait_timeout, "poll_interval": config.poll_interval})
-    cmd = ["digtk", "showcase", "es-schema", "create-indexes", "--schema-version", config.schema_version]
+    cmd = ["digtk", "showcase", "es", "create-indexes", "--schema-version", config.schema_version]
     if config.force:
         cmd.append("--force")
     result = exec(cmd)
@@ -167,7 +167,7 @@ def es_schema_set_write_aliases(context: OpExecutionContext, target: dict) -> di
     :returns: target, unchanged.
     :rtype: dict
     """
-    result = exec(["digtk", "showcase", "es-schema", "set-alias", "write", "--schema-version", target["version"]])
+    result = exec(["digtk", "showcase", "es", "set-alias", "write", "--schema-version", target["version"]])
     for a in result["aliases"]:
         context.log.info(f"{a['alias']} -> {a['index']} (was {', '.join(a['previous']) or 'unset'})")
     return target
@@ -175,7 +175,7 @@ def es_schema_set_write_aliases(context: OpExecutionContext, target: dict) -> di
 
 @op
 def es_schema_copy(context: OpExecutionContext, target: dict) -> dict:
-    """Copy each model's read index into its new write index (`digtk showcase es-schema copy --wait`).
+    """Copy each model's read index into its new write index (`digtk showcase es copy --wait`).
     Docs digtk wrote since the alias switch are kept.
 
     :param context: Dagster op execution context.
@@ -183,7 +183,7 @@ def es_schema_copy(context: OpExecutionContext, target: dict) -> dict:
     :returns: target, unchanged.
     :rtype: dict
     """
-    result = exec(["digtk", "showcase", "es-schema", "copy", "--wait", "--poll-interval", str(target["poll_interval"])])
+    result = exec(["digtk", "showcase", "es", "copy", "--wait", "--poll-interval", str(target["poll_interval"])])
     for c in result["copies"]:
         context.log.info(
             f"copied {c['source']} -> {c['dest']}: {c.get('created', 0)} created, "
@@ -199,7 +199,7 @@ def es_schema_compare(context: OpExecutionContext, target: dict):
     :param context: Dagster op execution context.
     :param dict target: es_schema_copy output.
     """
-    result = exec(["digtk", "showcase", "es-schema", "compare"])
+    result = exec(["digtk", "showcase", "es", "compare"])
     for c in result["counts"]:
         context.log.info(f"{c['source']}: {c['sourceCount']} docs, {c['dest']}: {c['destCount']} docs")
     context.log.info(f"Check the new indexes, then run es_schema_update_read_index with schema_version {target['version']}.")
@@ -230,7 +230,7 @@ def es_schema_set_read_aliases(context: OpExecutionContext, config: EsSchemaUpda
     if not config.schema_version:
         raise ValueError("schema_version is required")
 
-    state = exec(["digtk", "showcase", "es-schema", "state"])
+    state = exec(["digtk", "showcase", "es", "state"])
     behind = [
         alias for alias, targets in state.get("aliases", {}).items()
         if alias.endswith("-write") and targets != [f"{alias[:-len('-write')]}-{config.schema_version}"]
@@ -238,7 +238,7 @@ def es_schema_set_read_aliases(context: OpExecutionContext, config: EsSchemaUpda
     if behind:
         context.log.warning(f"{', '.join(behind)} aren't on {config.schema_version}; digtk writes won't reach the indexes being read")
 
-    result = exec(["digtk", "showcase", "es-schema", "set-alias", "read", "--schema-version", config.schema_version])
+    result = exec(["digtk", "showcase", "es", "set-alias", "read", "--schema-version", config.schema_version])
     for a in result["aliases"]:
         context.log.info(f"{a['alias']} -> {a['index']} (was {', '.join(a['previous']) or 'unset'})")
     context.log.info("Delete the old indexes with es_schema_delete_indexes once you're happy.")
@@ -268,7 +268,7 @@ def es_schema_revert_write_aliases(context: OpExecutionContext, config: EsSchema
         raise ValueError("schema_version is required")
     wait_for_writers(context, {"timeout": config.wait_timeout, "poll_interval": config.poll_interval})
 
-    state = exec(["digtk", "showcase", "es-schema", "state"])
+    state = exec(["digtk", "showcase", "es", "state"])
     split = [
         alias for alias, targets in state.get("aliases", {}).items()
         if alias.endswith("-read") and targets != [f"{alias[:-len('-read')]}-{config.schema_version}"]
@@ -276,7 +276,7 @@ def es_schema_revert_write_aliases(context: OpExecutionContext, config: EsSchema
     if split:
         context.log.warning(f"{', '.join(split)} aren't on {config.schema_version}; digtk writes won't reach the indexes being read")
 
-    result = exec(["digtk", "showcase", "es-schema", "set-alias", "write", "--schema-version", config.schema_version])
+    result = exec(["digtk", "showcase", "es", "set-alias", "write", "--schema-version", config.schema_version])
     for a in result["aliases"]:
         context.log.info(f"{a['alias']} -> {a['index']} (was {', '.join(a['previous']) or 'unset'})")
     context.log.info(
@@ -299,11 +299,11 @@ def es_schema_update_write_index():
 @op
 def es_schema_log_state(context: OpExecutionContext):
     """Log where every model's read/write alias points, then every index with
-    its version, doc count and aliases (`digtk showcase es-schema state`).
+    its version, doc count and aliases (`digtk showcase es state`).
 
     :param context: Dagster op execution context.
     """
-    state = exec(["digtk", "showcase", "es-schema", "state"])
+    state = exec(["digtk", "showcase", "es", "state"])
     context.log.info("\n".join(state["report"]))
 
 
@@ -325,7 +325,7 @@ def es_schema_delete_index_set(context: OpExecutionContext, config: EsDeleteInde
     """
     if not config.schema_version and not config.indexes:
         raise ValueError("schema_version or indexes is required")
-    cmd = ["digtk", "showcase", "es-schema", "delete-indexes", "--yes"]
+    cmd = ["digtk", "showcase", "es", "delete-indexes", "--yes"]
     if config.schema_version:
         cmd += ["--schema-version", config.schema_version]
     for index in config.indexes:

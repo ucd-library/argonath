@@ -7,8 +7,7 @@ Subcommands:
   pdf        — PDF derivative commands
   video      — video derivative commands
   audio      — audio derivative commands
-  es         — index items into the showcase website's Elasticsearch index
-  es-schema  — versioned ES index/alias management via the webapp
+  es         — showcase Elasticsearch indexing and versioned index/alias management
   formats    — report which media-type formats an item's bronze binaries span
   finalize   — write an item's item-level outputs after one-file-at-a-time derivatives
   build-item — assemble and write the item's complete, canonical gold item.jsonld.json
@@ -20,7 +19,8 @@ from typing import Annotated, List
 
 import typer
 
-from digtk.commands import audio, es, es_schema, image, pdf, video
+from digtk.commands import audio, es, image, pdf, video
+from digtk.commands import es_schema  # noqa: F401  registers on es.app
 from digtk.lib import items, reporting, utils
 from digtk.lib.config import (
     CONFIG, ReportingCollectionOption, ReportingJobIdOption, ShowcaseGoldProjectOption, TargetArgument,
@@ -36,7 +36,6 @@ app.add_typer(pdf.app,   name="pdf")
 app.add_typer(video.app, name="video")
 app.add_typer(audio.app, name="audio")
 app.add_typer(es.app,    name="es")
-app.add_typer(es_schema.app, name="es-schema")
 
 _ERRORS = (LookupError, OSError, RuntimeError, ValueError)
 
