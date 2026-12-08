@@ -430,8 +430,9 @@ class EsSchemaUpdateWriteIndexConfig(Config):
 class EsDeleteIndexesConfig(Config):
     """Config for lib.pipeline_es_schema.es_schema_delete_indexes.
 
+    `schema_version` is required; it defaults to "" only so default_run_config() can build launchpad defaults.
+    Legacy pre-versioning indexes are deleted with `digtk showcase es delete-indexes --index`.
+
     :param str schema_version: Delete every model's index at this version.
-    :param list[str] indexes: Individual indexes to delete, e.g. legacy <model>-<timestamp> ones.
     """
-    schema_version: str = Field("", description="Delete every model's <model>-<version> index, e.g. 1.0.0.")
-    indexes: list[str] = Field([], description="Individual indexes to delete, e.g. legacy item-1796318256761.")
+    schema_version: str = Field("", description="Required. Delete every model's <model>-<version> index, e.g. 1.0.0.")

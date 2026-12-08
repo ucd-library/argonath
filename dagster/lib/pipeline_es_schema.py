@@ -316,21 +316,16 @@ def es_schema_state():
 
 @op
 def es_schema_delete_index_set(context: OpExecutionContext, config: EsDeleteIndexesConfig):
-    """Delete a schema version's indexes and/or individual indexes. digtk
-    refuses anything an alias still points at.
+    """Delete every model's index for a schema version. digtk refuses
+    anything an alias still points at.
 
     :param context: Dagster op execution context.
     :param config: EsDeleteIndexesConfig.
-    :raises ValueError: If neither schema_version nor indexes was given.
+    :raises ValueError: If no schema_version was given.
     """
-    if not config.schema_version and not config.indexes:
-        raise ValueError("schema_version or indexes is required")
-    cmd = ["digtk", "showcase", "es", "delete-indexes", "--yes"]
-    if config.schema_version:
-        cmd += ["--schema-version", config.schema_version]
-    for index in config.indexes:
-        cmd += ["--index", index]
-    result = exec(cmd)
+    if not config.schema_version:
+        raise ValueError("schema_version is required, e.g. 1.0.0")
+    result = exec(["digtk", "showcase", "es", "delete-indexes", "--yes", "--schema-version", config.schema_version])
     context.log.info(f"deleted {', '.join(result['deleted']) or 'nothing'}")
     if result.get("missing"):
         context.log.info(f"not found: {', '.join(result['missing'])}")

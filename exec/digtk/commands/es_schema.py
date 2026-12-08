@@ -12,7 +12,7 @@ Subcommands:
   set-alias       — point every read or write alias at a version, atomically
   copy            — copy each read index into its write index
   compare         — fail if any write index has fewer docs than its read index
-  delete-indexes  — delete a version's indexes and/or named indexes
+  delete-indexes  — delete a version's indexes and/or named legacy indexes
 """
 from enum import Enum
 from typing import Annotated, List, Optional
@@ -129,11 +129,15 @@ def delete_indexes(
     schema_version: Annotated[Optional[str], typer.Option(
         "--schema-version", "-s", help="Delete every model's index for this version.",
     )] = None,
-    index: Annotated[Optional[List[str]], typer.Option("--index", help="An index to delete; repeatable.")] = None,
+    # Legacy indexes from before schema versioning
+    index: Annotated[Optional[List[str]], typer.Option(
+        "--index", help="A legacy pre-versioning index to delete, e.g. item-1796318256761; repeatable.",
+    )] = None,
     yes: Annotated[bool, typer.Option("--yes", help="Confirm the delete.")] = False,
 ):
-    """Delete a schema version's indexes and/or named indexes. Refused for any
-    index an alias still points at."""
+    """Delete a schema version's indexes and/or named indexes. --index is for
+    legacy <model>-<timestamp> indexes from before schema versioning, which
+    --schema-version can't reach. Refused for any index an alias still points at."""
     try:
         if not yes:
             raise ValueError("pass --yes to delete indexes")
