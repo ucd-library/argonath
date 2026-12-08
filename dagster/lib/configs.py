@@ -371,3 +371,68 @@ class DeleteItemIndexConfig(Config):
     collection: str = Field(
         "", description="Collection key to refresh afterwards when the item is gone from cask, e.g. bronze/preservica/haeger.",
     )
+
+
+# ---------------------------------------------------------------------------
+# Showcase Elasticsearch schema jobs (lib.pipeline_es_schema)
+# ---------------------------------------------------------------------------
+
+# Every showcase ES model shares one schema version, so these jobs act on all of them.
+
+class EsSchemaCreateWriteIndexConfig(Config):
+    """Config for lib.pipeline_es_schema.es_schema_create_write_index.
+
+    `schema_version` is required; it defaults to "" only so default_run_config() can build launchpad defaults.
+
+    :param str schema_version: New version; every model gets a <model>-<version> index.
+    :param bool force: Skip the safety checks and recreate unaliased indexes.
+    :param int poll_interval: Seconds between polls to check for active runs, and to check the copy progress.
+    :param int wait_timeout: Seconds to wait for active runs that are writing to elasticsearch to finish (items, rollups, reindexes, deletes) before failing.
+    """
+    schema_version: str = Field(
+        "", description="Required. New x.y.z schema version, e.g. 2.0.0; creates <model>-<version> from the website's index templates.",
+    )
+    force: bool = Field(
+        False, description="Skip the checks (read and write differ, mixed or non-newer versions) and recreate unaliased indexes.",
+    )
+    poll_interval: int = Field(10, description="Seconds between polls to check for active runs, and to check the copy progress.")
+    wait_timeout: int = Field(
+        3600, description="Seconds to wait for active runs that are writing to elasticsearch to finish (items, rollups, reindexes, deletes) before failing.",
+    )
+
+
+class EsSchemaUpdateReadIndexConfig(Config):
+    """Config for lib.pipeline_es_schema.es_schema_update_read_index.
+
+    `schema_version` defaults to "" only so default_run_config() can build launchpad defaults.
+
+    :param str schema_version: Version every model's read alias moves to.
+    """
+    schema_version: str = Field("", description="x.y.z schema version to point every <model>-read at.")
+
+
+class EsSchemaUpdateWriteIndexConfig(Config):
+    """Config for lib.pipeline_es_schema.es_schema_update_write_index.
+
+    `schema_version` defaults to "" only so default_run_config() can build launchpad defaults.
+
+    :param str schema_version: Version every model's write alias moves to.
+    :param int poll_interval: Seconds between polls to check for active runs.
+    :param int wait_timeout: Seconds to wait for active runs that are writing to elasticsearch to finish (items, rollups, reindexes, deletes) before failing.
+    """
+    schema_version: str = Field("", description="x.y.z schema version to point every <model>-write at, e.g. the read version to revert.")
+    poll_interval: int = Field(10, description="Seconds between polls to check for active runs.")
+    wait_timeout: int = Field(
+        3600, description="Seconds to wait for active runs that are writing to elasticsearch to finish (items, rollups, reindexes, deletes) before failing.",
+    )
+
+
+class EsDeleteIndexesConfig(Config):
+    """Config for lib.pipeline_es_schema.es_schema_delete_indexes.
+
+    `schema_version` is required; it defaults to "" only so default_run_config() can build launchpad defaults.
+    Legacy pre-versioning indexes are deleted with `digtk showcase es delete-indexes --index`.
+
+    :param str schema_version: Delete every model's index at this version.
+    """
+    schema_version: str = Field("", description="Required. Delete every model's <model>-<version> index, e.g. 1.0.0.")

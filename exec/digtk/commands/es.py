@@ -1,5 +1,6 @@
 """
-digtk showcase es — index items and collections into the showcase website's Elasticsearch indexes.
+digtk showcase es — index items and collections into the showcase website's Elasticsearch indexes,
+and manage its versioned indexes and aliases (commands in digtk.commands.es_schema).
 
 Subcommands:
   upsert             — index a single item by ark
@@ -11,6 +12,12 @@ Subcommands:
   prune              — delete indexed items no longer in bronze
   delete             — delete one or more items by ark
   delete-collection  — delete a collection and all its items
+  state              — list indexes with versions, doc counts and aliases
+  create-indexes     — create <model>-<version> for every model
+  set-alias          — point every read or write alias at a version, atomically
+  copy               — copy each read index into its write index
+  compare            — fail if any write index has fewer docs than its read index
+  delete-indexes     — delete a version's indexes and/or named indexes
 """
 import json
 from typing import Annotated, List
@@ -22,7 +29,7 @@ from digtk.lib import showcase_index, utils
 from digtk.lib.config import CONFIG, ShowcaseGoldProjectOption
 from digtk.models.digital_website import collection_index, collection_record
 
-app = typer.Typer(help="Showcase Elasticsearch indexing commands.", no_args_is_help=True)
+app = typer.Typer(help="Showcase Elasticsearch indexing and schema commands.", no_args_is_help=True)
 
 _ERRORS = (LookupError, OSError, RuntimeError, ValueError, httpx.HTTPError)
 

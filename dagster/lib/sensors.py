@@ -26,6 +26,7 @@ import dagster as dg
 from lib import collection_registry
 from lib.configs import CaskChangesConfig, collections_partitions
 from lib.pipeline_collection import _IN_FLIGHT
+from lib.pipeline_es_schema import es_writes_paused
 from lib.pipeline_index import gold_dcs_apply_cask_changes
 from lib.utils import default_run_config, exec, sensor_default_status, sensor_interval
 
@@ -264,6 +265,11 @@ def bronze_collection_cask_audit(context: dg.SensorEvaluationContext):
 
     :param context: Dagster sensor evaluation context.
     """
+    # Before reading changes, so the cursor holds.
+    paused = es_writes_paused(context.instance)
+    if paused:
+        return dg.SkipReason(paused)
+
     cursor = json.loads(context.cursor) if context.cursor else None
     importing = _importing_collections(context)
     result = collection_registry.cask_changes(cursor, {"hold": sorted(importing)})

@@ -224,10 +224,26 @@ def _prune_empty_dirs(path):
     return paths
 
 
+def _silver_item_dirs(group, name):
+    """Silver folders to search for website derivatives: each bronze item's,
+    or the collection's whole silver folder once bronze is gone.
+
+    :param str group: Collection group.
+    :param str name: Collection name.
+    :returns: fs-compatible silver folder paths.
+    :rtype: list[str]
+    """
+    if not fs.exists(f"cask:/bronze/{group}/{name}"):
+        return [f"cask:/silver/{group}/{name}"]
+    folders = collection_model.list_item_folders(name, {"group": group})
+    return [item_output_dirs(folder)[0] for folder in folders]
+
+
 def remove_collection_silver(key, opts={}):
     """Deletes the website derivatives (SILVER_WEBSITE_DIRS) of every item in
-    a collection's bronze, then any silver folders left with no files. Other
-    silver work is kept. Skipped while another gold project still has the collection.
+    a collection, found via bronze or, if bronze is gone, by walking silver.
+    Then prunes silver folders left with no files; other silver work is kept.
+    Skipped while another gold project still has the collection.
 
     :param str key: Collection key, [bronze/]<group>/<collection>.
     :param dict opts: 'project' (see item_record._project()), 'dry_run' (bool — report only).
@@ -242,8 +258,7 @@ def remove_collection_silver(key, opts={}):
         utils.warn(f"{key}: silver kept, {result['skipped']}")
         return result
 
-    for folder in collection_model.list_item_folders(name, {"group": group}):
-        silver = item_output_dirs(folder)[0]
+    for silver in _silver_item_dirs(group, name):
         for path in _website_dirs(silver):
             files = _count_files(path)
             if not opts.get("dry_run"):
