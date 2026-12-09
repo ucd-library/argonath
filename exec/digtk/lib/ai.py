@@ -151,6 +151,41 @@ def _extract_content(message):
 # 4xx worth retrying; others never succeed
 _RETRYABLE_4XX = {408, 409, 429}
 
+# Samwise's gateway (Open WebUI over LiteLLM) reports its own trouble reaching
+# the model backend as a 400 whose detail names the upstream error, e.g.
+# "litellm.InternalServerError: ... Connection error". That's a server blip
+# wearing a client-error status: worth retrying like a 5xx.
+_UPSTREAM_FAILURE = re.compile(
+    r"InternalServerError|ServiceUnavailableError|APIConnectionError|Connection error|Timeout",
+    re.IGNORECASE)
+
+
+def _error_detail(e):
+    """An API error's message plus whatever detail its response body carries.
+
+    The openai SDK's message for a body it doesn't recognize is just
+    'Error code: 400', with the gateway's real explanation left in e.body.
+
+    :param Exception e: The raised error.
+    :rtype: str
+    """
+    text = str(e)
+    body = getattr(e, "body", None)
+    detail = body.get("detail") or body.get("message") if isinstance(body, dict) else body
+    if detail and str(detail) not in text:
+        text = f"{text}: {detail}"
+    return text
+
+
+def _is_upstream_failure(status, detail):
+    """Whether a 4xx is really the gateway failing to reach the model backend.
+
+    :param int status: HTTP status code.
+    :param str detail: _error_detail() text.
+    :rtype: bool
+    """
+    return status == 400 and bool(_UPSTREAM_FAILURE.search(detail))
+
 
 class CallTooLong(RuntimeError):
     """Raised when one streamed chat completion runs past
@@ -262,6 +297,8 @@ def chat_completion(message, opts={}):
         (not retried).
     :raises RuntimeError: If every retry attempt fails, or at once on a client
         error (4xx other than 408/409/429, e.g. unknown model, request too large).
+        A 400 that only relays the gateway's failure to reach the model backend
+        (see _UPSTREAM_FAILURE) is retried like a server error.
     """
     client = get_client(opts)
     model = opts.get("model") or LLM_MODEL
@@ -299,12 +336,14 @@ def chat_completion(message, opts={}):
             raise
         except Exception as e:  # noqa: BLE001 — a transient endpoint blip should retry
             status = getattr(e, "status_code", None)
-            if status is not None and 400 <= status < 500 and status not in _RETRYABLE_4XX:
-                raise RuntimeError(f"Samwise rejected the request ({status}): {e}") from e
-            last_error = e
+            detail = _error_detail(e)
+            if (status is not None and 400 <= status < 500 and status not in _RETRYABLE_4XX
+                    and not _is_upstream_failure(status, detail)):
+                raise RuntimeError(f"Samwise rejected the request ({status}): {detail}") from e
+            last_error = detail
             print(
                 f"digtk: Samwise attempt {attempt + 1}/{retries} failed "
-                f"({type(e).__name__}: {e}); retrying", file=sys.stderr,
+                f"({type(e).__name__}: {detail}); retrying", file=sys.stderr,
             )
             time.sleep(min(60, 2 ** attempt))
     raise RuntimeError(f"Samwise chat completion failed after {retries} tries: {last_error}")

@@ -62,6 +62,8 @@ _MARGIN_SLACK = 10.0  # points: margin run clearance from body
 _GUTTER_MIN_W = 8.0   # points: narrowest column gutter
 _GUTTER_STRADDLE = 0.05  # share of lines crossing a gutter
 _GUTTER_BOTH = 0.25   # share of lines with words both sides
+_GUTTER_SIDE = 0.08   # offset columns: share of lines each side needs
+_GUTTER_SIDE_MIN = 3  # ...and at least this many, level with the other side
 _LOCAL_GAP_MIN = 14.0   # points: narrowest local-band gap
 _LOCAL_GAP_RATIO = 3.0  # ...times the line's usual word gap
 _LOCAL_BAND_MIN = 3     # lines sharing a gap make a band
@@ -380,6 +382,11 @@ def _find_gutters(lines, k, both_share):
     A gutter is a gap almost no word crosses, with words on both sides in a
     fair share of lines (which rules out ragged margins and table gaps).
 
+    Columns whose baselines don't line up (a table, a caption or a smaller
+    type size in one column), or a column that is mostly figures, share few
+    or no lines, so that test finds nothing. Then a gap also counts when each
+    side has its own lines level with the other side's (see _side_by_side()).
+
     :param list[_Line] lines: Lines in page order.
     :param int k: Most gutters to return.
     :param float both_share: Share of lines needing words on both sides.
@@ -394,13 +401,31 @@ def _find_gutters(lines, k, both_share):
     if hi - lo < 4 * _GUTTER_MIN_W:
         return []
     n = len(lines)
-    ok = []  # per 1-pt step: gutter candidate?
     xs = [lo + i for i in range(int(hi - lo) + 1)]
+    clear = []  # per 1-pt step: almost no word crosses
+    shared = []  # ...and enough lines have words on both sides
     for x in xs:
         straddle = sum(1 for sp in spans if any(x0 < x < x1 for x0, x1 in sp))
         both = sum(1 for sp in spans
                    if any(x1 <= x for _, x1 in sp) and any(x0 >= x for x0, _ in sp))
-        ok.append(straddle <= _GUTTER_STRADDLE * n and both >= both_share * n)
+        clear.append(straddle <= _GUTTER_STRADDLE * n)
+        shared.append(clear[-1] and both >= both_share * n)
+    found = _gutter_runs(xs, shared, k)
+    if found:
+        return found
+    ys = [ln.y for ln in lines]
+    return _gutter_runs(xs, [c and _side_by_side(spans, ys, x) for c, x in zip(clear, xs)], k)
+
+
+def _gutter_runs(xs, ok, k):
+    """The k widest runs of gutter-candidate steps, as gutters.
+
+    :param list[float] xs: The 1-pt steps across the page.
+    :param list[bool] ok: Whether each step is a gutter candidate.
+    :param int k: Most gutters to return.
+    :returns: [(x_center, width)] sorted by x.
+    :rtype: list[tuple]
+    """
     runs, start = [], None
     for i, flag in enumerate(ok + [False]):
         if flag and start is None:
@@ -411,6 +436,34 @@ def _find_gutters(lines, k, both_share):
             start = None
     runs.sort(reverse=True)
     return sorted((x, float(wd)) for wd, x in runs[:k])
+
+
+def _side_by_side(spans, ys, x):
+    """Whether text sits on both sides of x at the same height, on separate lines.
+
+    Each side needs _GUTTER_SIDE of the lines, and _GUTTER_SIDE_MIN of them
+    within the height the two sides share: a block top-left and another
+    bottom-right are not two columns.
+
+    :param list[list[tuple]] spans: Per line, its words' (x0, x1).
+    :param list[float] ys: Per line, its baseline.
+    :param float x: The candidate gutter position.
+    :rtype: bool
+    """
+    left, right = [], []
+    for sp, y in zip(spans, ys):
+        if any(x0 < x < x1 for x0, x1 in sp):
+            continue
+        if any(x1 <= x for _, x1 in sp):
+            left.append(y)
+        if any(x0 >= x for x0, _ in sp):
+            right.append(y)
+    need = max(_GUTTER_SIDE_MIN, _GUTTER_SIDE * len(spans))
+    if len(left) < need or len(right) < need:
+        return False
+    top, bottom = min(max(left), max(right)), max(min(left), min(right))
+    return all(sum(1 for y in side if bottom <= y <= top) >= _GUTTER_SIDE_MIN
+               for side in (left, right))
 
 
 def _line_gaps(ln):
@@ -773,6 +826,103 @@ def _squash(s):
     return re.sub(r"[^a-z0-9]", "", s.lower())
 
 
+def _merge_wrapped(split, more_words, cells):
+    """Add a row's wrapped lines to its cells, by where each word sits.
+
+    A continuation word belongs to the cell whose first-line text starts at
+    or left of it — cells wrap inside their own column.
+
+    :param list[list[_Word]] split: The first line's words per cell.
+    :param list[_Word] more_words: Words of the lines the row wraps onto.
+    :param list[str] cells: The layout's cell texts for this row.
+    :returns: (cells with the wrapped words added, mean cell quality)
+    :rtype: tuple
+    """
+    starts = [(min(w.x for w in cell), ci) for ci, cell in enumerate(split) if cell]
+    merged = [list(cell) for cell in split]
+    for w in more_words:
+        ci = next((c for x, c in reversed(starts) if x <= w.x + 1.0), starts[0][1])
+        merged[ci].append(w)
+    scores = [1.0 if not cell and not _tokens(spec)
+              else _similarity(" ".join(w.text for w in cell), spec)
+              for cell, spec in zip(merged, cells)]
+    return merged, sum(scores) / len(scores)
+
+
+def _assign_rows(lines, specs, assigned, lookahead):
+    """Match every table row to its line(s), before any text block can claim them.
+
+    A table's first matched row may sit anywhere below the previous table
+    (the best match wins); later rows follow within 'lookahead'. A row whose
+    cells wrap takes the lines below it that finish its text.
+
+    :param list[_Line] lines: Lines in reading order.
+    :param list[tuple] specs: _layout_specs() result.
+    :param dict assigned: {line index: (kind, ...)}, filled in place with
+        'row', 'rowmore' (a wrapped line of the row above) and 'demoted'.
+    :param int lookahead: Lines past the cursor a later row may match.
+    :returns: {spec index: line index just past that row}
+    :rtype: dict
+    """
+    ends = {}
+    cursor, anchored = 0, None  # anchored = block index of the table being followed
+    for si, (bi, kind, payload) in enumerate(specs):
+        if kind != "row":
+            continue
+        is_header, cells = payload
+        row_text = " ".join(cells)
+
+        def _sim(j):
+            return _similarity(row_text, lines[j].text)
+
+        if anchored == bi:
+            window = range(max(0, cursor - _BACKTRACK), min(cursor + lookahead, len(lines)))
+            best = next((j for j in window if j not in assigned and _sim(j) >= _MATCH_MIN), None)
+        else:
+            best = max((j for j in range(cursor, len(lines)) if j not in assigned),
+                       key=_sim, default=None)
+            if best is not None and _sim(best) < _MATCH_MIN:
+                best = None
+        if best is None:
+            continue
+        anchored = bi
+        split, quality = _align_cells(lines[best].words, cells)
+        cursor = ends[si] = best + 1
+        if split is None:
+            assigned[best] = ("demoted",)  # stays /P even in strict
+            continue
+        # wrapped cells: following lines made of the row's words not yet seen
+        row_tokens = _tokens(row_text)
+        covered = _tokens(lines[best].text) & row_tokens
+        nxt = specs[si + 1] if si + 1 < len(specs) else None
+        next_row = " ".join(nxt[2][1]) if nxt and nxt[0] == bi and nxt[1] == "row" else ""
+        more, j = [], best + 1
+        while j < len(lines) and j not in assigned and len(covered) < len(row_tokens):
+            lt = _tokens(lines[j].text)
+            if not lt or len(lt & row_tokens) / len(lt) < 0.6 or not (lt & row_tokens) - covered:
+                break
+            if next_row and _similarity(next_row, lines[j].text) >= _MATCH_MIN:
+                break  # the next row, not a wrap
+            more.append(j)
+            covered |= lt
+            j += 1
+        if more:
+            merged, merged_quality = _merge_wrapped(
+                split, [w for m in more for w in lines[m].words], cells)
+            if merged_quality >= quality:
+                split, quality = merged, merged_quality
+            else:
+                more = []
+        if quality < _CELL_MIN:
+            assigned[best] = ("demoted",)
+            continue
+        assigned[best] = ("row", bi, is_header, split)
+        for m in more:
+            assigned[m] = ("rowmore", bi)
+        cursor = ends[si] = (more[-1] if more else best) + 1
+    return ends
+
+
 def _assign_lines(lines, specs, opts={}):
     """Match each layout spec to the line(s) it covers, by fuzzy text match.
 
@@ -800,20 +950,11 @@ def _assign_lines(lines, specs, opts={}):
         lt = _tokens(line.text)
         return bool(lt) and len(lt & block_tokens) / len(lt) >= 0.6 and len(lt & block_tokens) >= 3
 
-    for bi, kind, payload in specs:
+    row_end = _assign_rows(lines, specs, assigned, lookahead)
+    for si, (bi, kind, payload) in enumerate(specs):
         if kind == "row":
-            is_header, cells = payload
-            row_text = " ".join(cells)
-            best = next((j for j in _window(li)
-                         if _similarity(row_text, lines[j].text) >= _MATCH_MIN), None)
-            if best is None:
-                continue
-            split, quality = _align_cells(lines[best].words, cells)
-            li = best + 1
-            if split is None or quality < _CELL_MIN:
-                assigned[best] = ("demoted",)  # stays /P even in strict
-                continue
-            assigned[best] = ("row", bi, is_header, split)
+            if si in row_end:
+                li = row_end[si]
         elif kind == "heading":
             text, level, lang = payload
             h_tokens = _tokens(text)
@@ -921,6 +1062,13 @@ def _match_layout(lines, blocks, opts={}):
             continue
         if a and a[0] == "text":
             line.lang = a[2]
+        if a and a[0] == "rowmore":  # a wrapped line of the row above; its words are in the cells
+            if current is not None and current.block_index == a[1] and current.rows:
+                row = current.rows[-1]
+                row.line = _Line(row.line.words + line.words, lang=row.line.lang)
+            else:
+                elements.append(line)
+            continue
         if a and a[0] == "row":
             _, bi, is_header, split = a
             if current is None or current.block_index != bi:

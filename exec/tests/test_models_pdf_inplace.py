@@ -36,6 +36,18 @@ def _scan_page(doc, tmp_path):
     return page
 
 
+def _sheet_page(doc, tmp_path):
+    """A text page with one image (points 100-500 x 300-700) holding several illustrations."""
+    img = tmp_path / "sheet.png"
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 400, 400))
+    pix.clear_with(240)
+    pix.save(str(img))
+    page = doc.new_page()
+    page.insert_text((72, 100), "Hand signals for noisy conditions.", fontsize=11)
+    page.insert_image(pymupdf.Rect(100, 300, 500, 700), filename=str(img))
+    return page
+
+
 def _doc(pdf):
     return pdf.Root.StructTreeRoot.K
 
@@ -303,7 +315,110 @@ def test_vector_chart_becomes_figure_with_its_paths(tmp_path):
         assert len([k for k in fig.K if not isinstance(k, pikepdf.Dictionary)]) == 3
 
 
-def test_figure_in_wrapped_scan_gets_a_clipped_redraw(tmp_path):
+def test_figures_sharing_one_image_each_get_their_own_crop(tmp_path):
+    doc = pymupdf.open()
+    _sheet_page(doc, tmp_path)
+    src = tmp_path / "sheet.pdf"
+    doc.save(str(src))
+    dest = tmp_path / "tagged.pdf"
+    # two drawings inside the one image, in fractions of the 595 x 842 page
+    specs = [{"bbox": [120 / 595, 320 / 842, 250 / 595, 450 / 842], "alt": "Arm circling at belt level."},
+             {"bbox": [300 / 595, 500 / 842, 450 / 595, 650 / 842], "alt": "Arm drawn across the neck."}]
+
+    stats = pdf_inplace.tag_pdf_inplace(str(src), str(dest), "Signals", {"figures": [specs]})
+
+    assert stats["figures"] == 2 and stats["untagged_images"] == 0
+    with pikepdf.open(str(dest)) as pdf:
+        figs = [k for k in _doc(pdf).K if str(k.S) == "/Figure"]
+        assert [str(f.Alt) for f in figs] == ["Arm circling at belt level.", "Arm drawn across the neck."]
+        ops = [str(op) for _, op in pikepdf.parse_content_stream(pdf.pages[0])]
+        assert ops.count("Do") == 3  # the image, then one cropped copy per figure
+    sheet, first, second = [i["bbox"] for i in pymupdf.open(str(dest))[0].get_image_info()]
+    assert sheet == pytest.approx((100, 300, 500, 700), abs=0.01)
+    # each figure's image covers its own box only, so a viewer outlines it alone
+    assert first == pytest.approx((120, 320, 250, 450), abs=1.5)
+    assert second == pytest.approx((300, 500, 450, 650), abs=1.5)
+    _assert_renders_alike(src, dest)
+
+
+def _assert_renders_alike(src, dest, page_no=0):
+    """The tagged page must look the same as the source page."""
+    before = pymupdf.open(str(src))[page_no].get_pixmap(dpi=100)
+    after = pymupdf.open(str(dest))[page_no].get_pixmap(dpi=100)
+    assert (before.width, before.height) == (after.width, after.height)
+    differing = sum(1 for a, b in zip(before.samples, after.samples) if abs(a - b) > 40)
+    assert differing <= 0.002 * len(before.samples)
+
+
+def _stencil_sheet_pdf(tmp_path):
+    """A page whose one image is a CCITT stencil mask (black line art), as scanned manuals use."""
+    import io
+
+    from PIL import Image, ImageDraw
+    art = Image.new("1", (400, 400), 1)
+    draw = ImageDraw.Draw(art)
+    draw.ellipse((40, 40, 160, 160), outline=0, width=6)      # upper left drawing
+    draw.rectangle((230, 240, 360, 370), outline=0, width=6)  # lower right drawing
+    buf = io.BytesIO()
+    art.save(buf, format="TIFF", compression="group4")
+    tiff = Image.open(io.BytesIO(buf.getvalue()))
+    offset, count = tiff.tag_v2[273][0], tiff.tag_v2[279][0]
+    path = tmp_path / "stencil.pdf"
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(595, 842))
+    image = pikepdf.Stream(pdf, buf.getvalue()[offset:offset + count])
+    image.stream_dict = pikepdf.Dictionary(
+        Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Image, Width=400, Height=400,
+        ImageMask=True, BitsPerComponent=1, Filter=pikepdf.Name.CCITTFaxDecode,
+        DecodeParms=pikepdf.Dictionary(K=-1, Columns=400, Rows=400))
+    page.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=image))
+    page.Contents = pikepdf.Stream(pdf, b"q 0 g 400 0 0 400 100 142 cm /Im0 Do Q")
+    pdf.save(str(path))
+    return path
+
+
+def test_crops_of_a_stencil_mask_image_look_the_same(tmp_path):
+    src = _stencil_sheet_pdf(tmp_path)
+    dest = tmp_path / "tagged.pdf"
+    # the image sits at points 100-500 x 300-700 (from the top); one box per drawing
+    specs = [{"bbox": [120 / 595, 320 / 842, 280 / 595, 480 / 842], "alt": "A ring."},
+             {"bbox": [310 / 595, 520 / 842, 480 / 595, 690 / 842], "alt": "A box."}]
+
+    stats = pdf_inplace.tag_pdf_inplace(str(src), str(dest), "Signals", {"figures": [specs]})
+
+    assert stats["figures"] == 2
+    with pikepdf.open(str(dest)) as pdf:
+        crops = [x for n, x in pdf.pages[0].Resources.XObject.items() if n.startswith("/FigCrop")]
+        assert len(crops) == 2 and all(bool(x.ImageMask) for x in crops)
+    _assert_renders_alike(src, dest)
+    # and the crop alone carries its drawing's ink: neither blank nor inverted
+    region = pymupdf.open(str(src))[0].get_pixmap(clip=pymupdf.Rect(120, 320, 280, 480), dpi=100,
+                                                   colorspace=pymupdf.csGRAY)
+    painted = sum(1 for v in region.samples if v < 128) / len(region.samples)
+    with pikepdf.open(str(dest)) as pdf:
+        bits = pdf.pages[0].Resources.XObject["/FigCrop0"].read_bytes()
+    paint_bits = sum(bin(byte ^ 0xFF).count("1") for byte in bits) / (8 * len(bits))
+    assert paint_bits == pytest.approx(painted, abs=0.05)
+
+
+def test_figure_boxed_smaller_than_its_image_still_owns_it(tmp_path):
+    doc = pymupdf.open()
+    _sheet_page(doc, tmp_path)
+    src = tmp_path / "sheet.pdf"
+    doc.save(str(src))
+    dest = tmp_path / "tagged.pdf"
+    # the box sits in the image's lower right, so the image's centre is outside it
+    spec = {"bbox": [320 / 595, 520 / 842, 480 / 595, 680 / 842], "alt": "A wheel hub."}
+
+    stats = pdf_inplace.tag_pdf_inplace(str(src), str(dest), "Parts", {"figures": [[spec]]})
+
+    assert stats["figures"] == 1 and stats["untagged_images"] == 0
+    with pikepdf.open(str(dest)) as pdf:
+        ops = [str(op) for _, op in pikepdf.parse_content_stream(pdf.pages[0])]
+        assert ops.count("Do") == 1  # the image itself is the figure
+
+
+def test_figure_in_wrapped_scan_gets_its_own_crop(tmp_path):
     doc = pymupdf.open()
     _scan_page(doc, tmp_path)
     src = tmp_path / "scan.pdf"
@@ -318,9 +433,13 @@ def test_figure_in_wrapped_scan_gets_a_clipped_redraw(tmp_path):
         assert _kinds(_doc(pdf)) == ["/Figure"]
         assert str(_doc(pdf).K[0].Alt) == "A stamp."
         ops = [str(op) for _, op in pikepdf.parse_content_stream(pdf.pages[0])]
-        assert ops.count("Do") == 2  # the scan, then its clipped copy
+        assert ops.count("Do") == 2  # the scan, then the figure's own crop of it
     scan, copy = [i["bbox"] for i in pymupdf.open(str(dest))[0].get_image_info()]
-    assert copy == pytest.approx(scan, abs=0.01)  # same pixels, same place
+    page = pymupdf.open(str(dest))[0].rect
+    # the crop sits on the figure's box, not on the whole scan
+    assert copy == pytest.approx((0.2 * page.width, 0.2 * page.height,
+                                  0.6 * page.width, 0.5 * page.height), abs=2.5)
+    _assert_renders_alike(src, dest)
 
 
 def _wrap_scaled(src, dest):
