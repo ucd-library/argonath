@@ -1051,7 +1051,7 @@ def prepare_tag_pdf_pages(target, opts={}):
     it cached and only assembles, tags and validates — so page ranges can run
     in separate processes first (see digtk.models.remediation). Anything not
     cached (a failed page) is simply done by tag_pdf() itself. A PDF whose own
-    tags tag_pdf() will likely keep is skipped (see _likely_keeps_existing_tags()).
+    tags tag_pdf() will likely keep is skipped (see likely_keeps_existing_tags()).
 
     :param str|digtk.lib.items.ItemLocation target: Item ARK, 'cask:/workspace/...'
         item path, or a resolved location — see digtk.lib.items.resolve_target().
@@ -1100,7 +1100,7 @@ def prepare_tag_pdf_pages(target, opts={}):
         for pages in pages_by_pdf.values():
             filename = pages[0]["filename"]
             inplace, text_flags = _document_mode(pages, opts)
-            if inplace and _likely_keeps_existing_tags(pages[0]["pdf_path"], text_flags, opts):
+            if inplace and likely_keeps_existing_tags(pages[0]["pdf_path"], {**opts, "text_flags": text_flags}):
                 utils.log(f"{filename}: existing tags are sound; tag-pdf keeps them, no page work to do")
                 pdfs[filename] = {"skipped": "existing tags are sound; tag-pdf keeps them"}
                 continue
@@ -1134,20 +1134,29 @@ def prepare_tag_pdf_pages(target, opts={}):
     return result
 
 
-def _likely_keeps_existing_tags(pdf_path, text_flags, opts):
+def likely_keeps_existing_tags(pdf_path, opts={}):
     """Whether tag_pdf() will probably keep this PDF's own tags (see _keep_existing_tags()).
 
     Runs only _keep_existing_tags()' cheap checks: auto mode, every page has
     text, existing_tags.inspect() finds usable tags, and no font needs
-    embedding. If tag_pdf() rejects the tags later (veraPDF still fails), it
-    does the uncached per-page work itself.
+    embedding. tag_pdf() can still reject the tags afterwards (veraPDF fails
+    with them kept), so callers that skip per-page work on a True answer must
+    check the tag_pdf() result's 'existing_tags' and redo it (see
+    digtk.models.remediation.finish()).
 
-    :param str pdf_path: Local staged copy of the PDF.
-    :param list[bool] text_flags: One bool per page of the whole PDF (see _document_mode()).
-    :param dict opts: tag_pdf() opts.
+    :param str pdf_path: Local copy of the PDF.
+    :param dict opts: tag_pdf() opts, plus 'text_flags' (list[bool], optional —
+        one per page of the whole PDF, see _document_mode(); read from the PDF
+        when not given).
+    :returns: True when the existing tags would be kept.
     :rtype: bool
     """
-    if opts.get("mode", "auto") != "auto" or not text_flags or not all(text_flags):
+    if opts.get("mode", "auto") != "auto":
+        return False
+    text_flags = opts.get("text_flags")
+    if text_flags is None:
+        text_flags = pdf_inplace.text_pages(pdf_path)
+    if not text_flags or not all(text_flags):
         return False
     report = existing_tags.inspect(pdf_path)
     if not (report["tagged"] and report["usable"]):

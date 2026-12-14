@@ -14,6 +14,12 @@ spread across parallel Dagster ops:
             back to the source; delete the scratch folder
   run()     all three in one process: init(), pages() over every page, finish()
 
+A PDF that arrives with sound tags of its own (born-digital, already
+tagged) is spotted at init() (accessibility.likely_keeps_existing_tags()):
+tag-pdf keeps those tags and uses none of the per-page work, so pages() skips
+it. If finish()'s tag-pdf rejects the tags after all (veraPDF still fails
+with them kept), finish() does the page work then and tags again.
+
 run() and the parallel route go through the same steps and the same cached
 per-page functions, so a change to one is a change to both. Tool options are
 fixed at init() and read back from the manifest by every later phase, so all
@@ -39,12 +45,15 @@ ALLOWED_STEPS = [s for s in workspace.STEP_ORDER
                  if s not in workspace.FOLDER_STEPS and s != "tag-pdf-pages"]
 
 # tag-pdf result fields finish() reports.
-REMEDIATE_RESULT_FIELDS = ("compliant", "passed_rules", "failed_rules", "mode", "ocr_pages",
+REMEDIATE_RESULT_FIELDS = ("compliant", "passed_rules", "failed_rules", "mode", "ocr_pages", "existing_tags",
                            "fonts_embedded", "fonts_not_embedded")
 
 # Under the scratch folder: the job's manifest and the page phases' status files.
 STATE_DIR = "remediation"
 MANIFEST_NAME = "manifest.json"
+
+# pages()' skip reason for a PDF whose own tags tag-pdf keeps.
+KEPT_TAGS_SKIP = "existing tags are sound; tag-pdf keeps them"
 
 # Worst first: how a step's status across page ranges combines.
 _STATUS_RANK = ["error", "partial", "success", "skipped"]
@@ -131,7 +140,9 @@ def init(source, dest, opts={}):
         the scratch folder, for debugging), 'reporting_job_id' /
         'reporting_collection' (see workspace.run()).
     :returns: {"status": "success", "job_id": str, "scratch": str, "input": source,
-        "output": dest, "filename": str, "pages": int (the PDF's page count)}
+        "output": dest, "filename": str, "pages": int (the PDF's page count),
+        "keeps_existing_tags": bool (tag-pdf will likely keep the PDF's own
+        tags, so pages() has nothing to do and need not be fanned out)}
     :rtype: dict
     :raises ValueError: On a bad source/dest or step list.
     """
@@ -154,14 +165,18 @@ def init(source, dest, opts={}):
             local = os.path.join(tmp_dir, name)
             fs.write(local, src=staged, opts={"replace": True})
             manifest["pages"] = pdf_render.page_count(local)
+            manifest["keeps_existing_tags"] = accessibility.likely_keeps_existing_tags(
+                local, manifest["step_opts"].get("tag-pdf", {}))
         fs.write(_state_path(job_id, MANIFEST_NAME), data=json.dumps(manifest, indent=2).encode(),
                  opts={"replace": True})
     except Exception:
         _cleanup(manifest)
         raise
-    utils.log(f"{name}: {manifest['pages']} page(s), job {job_id}")
+    utils.log(f"{name}: {manifest['pages']} page(s), job {job_id}"
+              + (f"; {KEPT_TAGS_SKIP}" if manifest["keeps_existing_tags"] else ""))
     return {"status": "success", "job_id": job_id, "scratch": manifest["scratch"], "input": source,
-            "output": dest, "filename": name, "pages": manifest["pages"]}
+            "output": dest, "filename": name, "pages": manifest["pages"],
+            "keeps_existing_tags": manifest["keeps_existing_tags"]}
 
 
 def _page_steps(steps):
@@ -195,12 +210,16 @@ def pages(job_id, opts={}):
 
     A page that fails is recorded (status "partial") and left for finish(),
     which redoes anything not cached. The step summary is also written to the
-    scratch folder, for finish() to report.
+    scratch folder, for finish() to report. When init() found that tag-pdf
+    will keep the PDF's own tags, nothing runs and every step is "skipped".
 
     :param str job_id: Job id (see init()).
-    :param dict opts: 'pages' (set[int], optional — default every page).
+    :param dict opts: 'pages' (set[int], optional — default every page),
+        'force' (bool — run even when the tags are to be kept) and
+        'step_opts' (dict, optional — replaces the manifest's; see finish()).
     :returns: {"status": "success"|"partial", "job_id", "pages": str (e.g.
-        '1-5', or 'all'), "steps": {step: "success"|"partial"|"skipped"|"error: ..."}}
+        '1-5', or 'all'), "steps": {step: "success"|"partial"|"skipped"|"error: ..."},
+        "skipped": KEPT_TAGS_SKIP (only when skipped)}
     :rtype: dict
     :raises LookupError: If there's no such job.
     :raises ValueError: If a page is past the end of the PDF.
@@ -215,9 +234,16 @@ def pages(job_id, opts={}):
     spec = workspace.format_pages(selected) if selected else "all"
     steps = _page_steps(manifest["steps"])
     status_path = _state_path(job_id, f"pages-{spec.replace(',', '_')}.json")
+    if manifest.get("keeps_existing_tags") and not opts.get("force"):
+        utils.log(f"{manifest['filename']}: {KEPT_TAGS_SKIP}; no page work for pages {spec}")
+        status = {"status": "success", "job_id": job_id, "pages": spec,
+                  "steps": {step: "skipped" for step in steps}, "skipped": KEPT_TAGS_SKIP}
+        fs.write(status_path, data=json.dumps(status).encode(), opts={"replace": True})
+        return status
     try:
         result = workspace.run(manifest["scratch"], {
-            "steps": steps, "step_opts": manifest["step_opts"], "files": [manifest["filename"]],
+            "steps": steps, "step_opts": opts.get("step_opts") or manifest["step_opts"],
+            "files": [manifest["filename"]],
             "pages": selected, "reporting_job_id": manifest["reporting_job_id"],
             "reporting_collection": manifest["reporting_collection"],
         })
@@ -260,6 +286,42 @@ def _merge_page_statuses(job_id):
     return merged
 
 
+def _tag(manifest, step_opts):
+    """Run tag-pdf on a job's PDF.
+
+    :param dict manifest: The job's manifest.
+    :param dict step_opts: workspace.run() step_opts.
+    :returns: (workspace.run() result, the PDF's tag-pdf result)
+    :rtype: tuple[dict, dict]
+    :raises RuntimeError: If tag-pdf failed or produced no tagged PDF.
+    """
+    name = manifest["filename"]
+    result = workspace.run(manifest["scratch"], {
+        "steps": ["tag-pdf"], "step_opts": step_opts, "files": [name],
+        "reporting_job_id": manifest["reporting_job_id"],
+        "reporting_collection": manifest["reporting_collection"],
+    })
+    tag = result["items"][0]["steps"].get("tag-pdf") or {}
+    if tag.get("status") == "error":
+        raise RuntimeError(f"tag-pdf failed: {tag['error']}")
+    pdf = (tag.get("pdfs") or {}).get(name) or {}
+    if not pdf.get("path"):
+        raise RuntimeError(f"tag-pdf produced no tagged PDF for {name}")
+    return result, pdf
+
+
+def _new_tags_step_opts(step_opts):
+    """step_opts that make tag-pdf write new tags instead of keeping the PDF's own.
+
+    In place, since keeping was only considered because every page has text;
+    'skip_existing' off so the first attempt's outputs are replaced.
+
+    :param dict step_opts: The job's step_opts.
+    :rtype: dict
+    """
+    return {**step_opts, "tag-pdf": {**step_opts.get("tag-pdf", {}), "mode": "inplace", "skip_existing": False}}
+
+
 def finish(job_id, opts={}):
     """Assemble, tag and validate the PDF, copy it to the job's output, and clean up.
 
@@ -267,31 +329,35 @@ def finish(job_id, opts={}):
     that isn't cached itself. The scratch folder is deleted whether or not
     this worked, unless the job (or opts) says to keep it.
 
+    When init() expected tag-pdf to keep the PDF's own tags (so pages() did
+    nothing) but tag-pdf replaced them, the first result lacks the per-page
+    work (alt text, figures, ...): pages() is then run over every page and
+    tag-pdf again, both in place with new tags.
+
     :param str job_id: Job id (see init()).
     :param dict opts: 'keep_scratch' (bool) — keep the scratch folder even if init() didn't say to.
     :returns: {"status": "success"|"partial", "input", "output", "scratch",
         **REMEDIATE_RESULT_FIELDS present in the tag-pdf result,
         "steps": {step: "success"|"partial"|"skipped"|"error: ..."}} —
         "partial" when any page range's step (bar tag-pdf-pages, whose misses
-        tag-pdf makes up), or tag-pdf itself, wasn't a full success.
+        tag-pdf makes up), or tag-pdf itself, wasn't a full success. Plus
+        "existing_tags_rejected": True when the fallback above ran.
     :rtype: dict
     :raises LookupError: If there's no such job.
     :raises RuntimeError: If tag-pdf failed or produced no tagged PDF.
     """
     manifest = read_manifest(job_id)
     name, source, dest = manifest["filename"], manifest["input"], manifest["output"]
+    rejected = False
     try:
-        result = workspace.run(manifest["scratch"], {
-            "steps": ["tag-pdf"], "step_opts": manifest["step_opts"], "files": [name],
-            "reporting_job_id": manifest["reporting_job_id"],
-            "reporting_collection": manifest["reporting_collection"],
-        })
-        tag = result["items"][0]["steps"].get("tag-pdf") or {}
-        if tag.get("status") == "error":
-            raise RuntimeError(f"tag-pdf failed: {tag['error']}")
-        pdf = (tag.get("pdfs") or {}).get(name) or {}
-        if not pdf.get("path"):
-            raise RuntimeError(f"tag-pdf produced no tagged PDF for {name}")
+        result, pdf = _tag(manifest, manifest["step_opts"])
+        if manifest.get("keeps_existing_tags") and not (pdf.get("existing_tags") or {}).get("kept"):
+            rejected = True
+            utils.warn(f"{name}: tag-pdf replaced the existing tags after all; "
+                       "running the page steps and tagging again")
+            step_opts = _new_tags_step_opts(manifest["step_opts"])
+            pages(job_id, {"force": True, "step_opts": step_opts})
+            result, pdf = _tag(manifest, step_opts)
 
         utils.log(f"{name}: tagged PDF -> {dest}")
         fs.copy(pdf["path"], dest, {"replace": True})
@@ -308,6 +374,7 @@ def finish(job_id, opts={}):
         "status": status, "input": source, "output": dest, "scratch": manifest["scratch"],
         **{field: pdf[field] for field in REMEDIATE_RESULT_FIELDS if field in pdf},
         "steps": steps,
+        **({"existing_tags_rejected": True} if rejected else {}),
     }
 
 

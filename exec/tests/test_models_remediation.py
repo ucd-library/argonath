@@ -32,7 +32,8 @@ def cask(monkeypatch):
     """In-memory CaskFS for fs.copy/write/read/ls/delete/add_derivative_link,
     plus a workspace.run() stub; returns the store and recorded calls."""
     state = {"files": {}, "copy": [], "link": [], "delete": [], "run": [],
-             "page_result": _page_result(), "tag_result": _tag_pdf_result()}
+             "page_result": _page_result(), "tag_result": _tag_pdf_result(),
+             "keeps_tags": False, "keeps_calls": []}
 
     def fake_copy(src, dest, opts={}):
         state["copy"].append((src, dest, opts))
@@ -72,6 +73,8 @@ def cask(monkeypatch):
                         lambda path, source, opts={}: state["link"].append((path, source, opts)))
     monkeypatch.setattr(pdf_render, "page_count", lambda path, opts={}: 12)
     monkeypatch.setattr(workspace, "run", fake_run)
+    monkeypatch.setattr(accessibility, "likely_keeps_existing_tags",
+                        lambda path, opts={}: state["keeps_calls"].append(opts) or state["keeps_tags"])
     return state
 
 
@@ -85,7 +88,8 @@ def test_init_stages_the_pdf_and_writes_the_manifest(cask):
     result = _init({"step_opts": {"tag-pdf": {"lang": "es"}}, "steps": ["tag-pdf", "alt-text"]})
 
     assert result == {"status": "success", "job_id": "run-1", "scratch": SCRATCH, "input": SOURCE,
-                      "output": DEST, "filename": "report.pdf", "pages": 12}
+                      "output": DEST, "filename": "report.pdf", "pages": 12,
+                      "keeps_existing_tags": False}
     assert cask["copy"] == [(SOURCE, f"{SCRATCH}/source/report.pdf", {"replace": True})]
     manifest = remediation.read_manifest("run-1")
     assert manifest["steps"] == ["alt-text", "tag-pdf"]  # put in step order
@@ -267,3 +271,88 @@ def test_run_cleans_up_when_the_page_phase_raises(cask):
     with pytest.raises(RuntimeError):
         remediation.run(SOURCE, DEST, {"job_id": "j2", "keep_scratch": True})
     assert len(cask["delete"]) == 1
+
+
+# --- a PDF whose own tags tag-pdf keeps ------------------------------------------
+
+def _tag_result_with(existing):
+    result = _tag_pdf_result()
+    result["items"][0]["steps"]["tag-pdf"]["pdfs"]["report.pdf"]["existing_tags"] = existing
+    return result
+
+
+KEPT = {"found": True, "kept": True, "problems": [], "figures": 1, "figures_without_alt": 0}
+REJECTED = {"found": True, "kept": False, "problems": ["2 PDF/UA rule(s) still fail with the existing tags kept"],
+            "figures": 1, "figures_without_alt": 0}
+
+
+def test_init_records_whether_tag_pdf_keeps_the_existing_tags(cask):
+    cask["keeps_tags"] = True
+
+    result = _init({"step_opts": {"tag-pdf": {"mode": "auto", "embed_fonts": True}}})
+
+    assert result["keeps_existing_tags"] is True
+    assert remediation.read_manifest("run-1")["keeps_existing_tags"] is True
+    assert cask["keeps_calls"] == [{"mode": "auto", "embed_fonts": True}]
+
+
+def test_pages_does_nothing_when_the_existing_tags_are_kept(cask):
+    cask["keeps_tags"] = True
+    _init()
+
+    result = remediation.pages("run-1", {"pages": {1, 2, 3}})
+
+    assert cask["run"] == []
+    assert result == {"status": "success", "job_id": "run-1", "pages": "1-3",
+                      "steps": {"alt-text": "skipped", "tag-pdf-pages": "skipped"},
+                      "skipped": remediation.KEPT_TAGS_SKIP}
+    assert json.loads(cask["files"][f"{SCRATCH}/remediation/pages-1-3.json"]) == result
+
+
+def test_pages_force_runs_even_when_the_existing_tags_are_kept(cask):
+    cask["keeps_tags"] = True
+    _init()
+
+    remediation.pages("run-1", {"force": True, "step_opts": {"tag-pdf": {"mode": "inplace"}}})
+
+    assert cask["run"][0][1]["step_opts"] == {"tag-pdf": {"mode": "inplace"}}
+
+
+def test_finish_tags_once_when_the_existing_tags_are_kept(cask):
+    cask["keeps_tags"] = True
+    cask["tag_result"] = _tag_result_with(KEPT)
+    _init()
+    remediation.pages("run-1")
+
+    result = remediation.finish("run-1")
+
+    assert [opts["steps"] for _, opts in cask["run"]] == [["tag-pdf"]]
+    assert result["status"] == "success" and result["existing_tags"] == KEPT
+    assert result["steps"] == {"alt-text": "skipped", "tag-pdf-pages": "skipped", "tag-pdf": "success"}
+    assert "existing_tags_rejected" not in result
+
+
+def test_finish_does_the_page_work_when_the_existing_tags_are_rejected(cask, monkeypatch):
+    cask["keeps_tags"] = True
+    _init({"step_opts": {"tag-pdf": {"lang": "es", "skip_existing": True}}})
+    remediation.pages("run-1", {"pages": {1, 2}})
+    tag_results = [_tag_result_with(REJECTED), _tag_result_with({**REJECTED, "problems": []})]
+    calls = []
+
+    def fake_run(target, opts={}):
+        calls.append(opts)
+        return tag_results.pop(0) if opts["steps"] == ["tag-pdf"] else cask["page_result"]
+    monkeypatch.setattr(workspace, "run", fake_run)
+
+    result = remediation.finish("run-1")
+
+    new_tags = {"tag-pdf": {"lang": "es", "skip_existing": False, "mode": "inplace"}}
+    assert [(opts["steps"], opts["step_opts"]) for opts in calls] == [
+        (["tag-pdf"], {"tag-pdf": {"lang": "es", "skip_existing": True}}),
+        (["alt-text", "tag-pdf-pages"], new_tags),
+        (["tag-pdf"], new_tags),
+    ]
+    assert calls[1]["pages"] == set()  # every page
+    assert result["existing_tags_rejected"] is True and result["status"] == "success"
+    assert result["steps"] == {"alt-text": "success", "tag-pdf-pages": "success", "tag-pdf": "success"}
+    assert cask["copy"][-1] == (TAGGED, DEST, {"replace": True})

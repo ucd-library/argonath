@@ -1612,3 +1612,32 @@ def test_prepare_tag_pdf_pages_does_page_work_when_tags_are_replaced(monkeypatch
     assert result["pdfs"]["document.pdf"]["pages"] == {
         "1": {"text_layer": "page has text"}, "2": {"text_layer": "page has text"}}
     assert fake_existing["inspect"] == ([] if change == "mode" else [fake_existing["inspect"][0]])
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("sound", True), ("untagged", False), ("faulty", False), ("fonts", False),
+    ("fonts-not-embedding", True), ("mode", False), ("scan-page", False),
+])
+def test_likely_keeps_existing_tags(monkeypatch, fake_existing, case, expected):
+    opts = {}
+    if case == "untagged":
+        fake_existing["report"] = UNTAGGED
+    elif case == "faulty":
+        fake_existing["report"] = FAULTY
+    elif case.startswith("fonts"):
+        monkeypatch.setattr(pdf_inplace, "unembedded_fonts", lambda path: ["Helvetica"])
+        if case == "fonts-not-embedding":
+            opts["embed_fonts"] = False
+    elif case == "mode":
+        opts["mode"] = "rebuild"
+    elif case == "scan-page":
+        monkeypatch.setattr(pdf_inplace, "text_pages", lambda path: [True, False])
+
+    assert accessibility.likely_keeps_existing_tags("doc.pdf", opts) is expected
+    # no structure-tree inspection when the mode or a scan page already decides it
+    assert (fake_existing["inspect"] == []) == (case in ("mode", "scan-page"))
+
+
+def test_likely_keeps_existing_tags_uses_given_text_flags(monkeypatch, fake_existing):
+    monkeypatch.setattr(pdf_inplace, "text_pages", lambda path: pytest.fail("text_pages read"))
+    assert accessibility.likely_keeps_existing_tags("doc.pdf", {"text_flags": [True, True]}) is True
