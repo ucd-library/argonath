@@ -196,6 +196,7 @@ def fake_steps(monkeypatch):
     monkeypatch.setitem(workspace.STEPS, "split-apply", (recorder("split-apply"), {"image"}))
     monkeypatch.setitem(workspace.STEPS, "ocr", (recorder("ocr"), {"image", "pdf"}))
     monkeypatch.setitem(workspace.STEPS, "alt-text", (recorder("alt-text"), {"image", "pdf"}))
+    monkeypatch.setitem(workspace.STEPS, "tag-pdf-pages", (recorder("tag-pdf-pages"), {"pdf"}))
     monkeypatch.setitem(workspace.STEPS, "tag-pdf", (recorder("tag-pdf"), {"pdf"}))
     return calls
 
@@ -320,6 +321,51 @@ def test_run_with_a_pdf_file_runs_tag_pdf(monkeypatch, fake_steps, tracked):
     assert [name for name, _, _ in fake_steps] == ["ocr", "tag-pdf"]
 
 
+def test_run_with_pages_passes_them_through_and_labels_the_range(monkeypatch, fake_steps, tracked):
+    monkeypatch.setattr(workspace, "resolve_targets", lambda target, opts={}: [WS_ITEM])
+
+    result = workspace.run("x", opts={
+        "steps": ["tag-pdf", "alt-text", "tag-pdf-pages"],
+        "step_opts": {"tag-pdf": {"lang": "es"}, "alt-text": {"want_long": True}},
+        "files": ["document.pdf"], "pages": {1, 2, 3, 7},
+    })
+
+    assert [(name, opts) for name, _, opts in fake_steps] == [
+        ("alt-text", {"want_long": True, "files": {"document.pdf"}, "pages": {1, 2, 3, 7}}),
+        # tag-pdf-pages takes tag-pdf's options
+        ("tag-pdf-pages", {"lang": "es", "files": {"document.pdf"}, "pages": {1, 2, 3, 7}}),
+        ("tag-pdf", {"lang": "es", "files": {"document.pdf"}, "pages": {1, 2, 3, 7}}),
+    ]
+    label = "cask:/workspace/jdoe/box-12/source/folder-3#document.pdf@p1-3,7"
+    assert result["items"][0]["item"] == label
+    assert [c["stage"] for c in tracked] == ["alt-text", "tag-pdf-pages", "tag-pdf"]
+    assert {c["item_id"] for c in tracked} == {label}
+
+
+def test_run_rejects_pages_without_files(fake_steps):
+    with pytest.raises(ValueError, match="pages needs files"):
+        workspace.run("x", opts={"steps": ["alt-text"], "pages": {1}})
+
+
+@pytest.mark.parametrize("spec,pages", [
+    ("3", {3}), ("1-5,9", {1, 2, 3, 4, 5, 9}), (" 2 , 4-5 ", {2, 4, 5}), ("7-7", {7}),
+])
+def test_parse_pages(spec, pages):
+    assert workspace.parse_pages(spec) == pages
+
+
+@pytest.mark.parametrize("spec", ["", "0", "5-3", "a", "1-", "1,,2", "-2"])
+def test_parse_pages_rejects_bad_selections(spec):
+    with pytest.raises(ValueError):
+        workspace.parse_pages(spec)
+
+
+def test_format_pages_round_trips():
+    assert workspace.format_pages([9, 1, 2, 3, 5, 4]) == "1-5,9"
+    assert workspace.format_pages({4}) == "4"
+    assert workspace.parse_pages(workspace.format_pages({1, 3, 4, 10})) == {1, 3, 4, 10}
+
+
 def test_list_items_lists_each_folders_image_and_pdf_files(monkeypatch):
     monkeypatch.setattr(items, "list_workspace_items", lambda path: [
         "cask:/workspace/jdoe/box-12/source", "cask:/workspace/jdoe/box-12/source/folder-3",
@@ -354,99 +400,3 @@ def test_list_folders_skips_reserved_scratch_users(monkeypatch):
     }))
 
     assert [f["key"] for f in workspace.list_folders()] == ["workspace/jdoe/box-12"]
-
-
-@pytest.fixture
-def remediation(monkeypatch):
-    """Stub fs and run() for remediate_file(); returns the recorded calls."""
-    calls = {"copy": [], "link": [], "delete": [], "run": []}
-    monkeypatch.setattr(fs, "copy", lambda src, dest, opts={}: calls["copy"].append((src, dest, opts)))
-    monkeypatch.setattr(fs, "add_derivative_link",
-                        lambda path, source, opts={}: calls["link"].append((path, source, opts)))
-    monkeypatch.setattr(fs, "delete", lambda path, opts={}: calls["delete"].append((path, opts)))
-    calls["result"] = {"status": "success", "items": [{"item": "x", "ark": None, "steps": {
-        "alt-text": {"status": "success"},
-        "tag-pdf": {"status": "success", "pdfs": {"report.pdf": {
-            "path": "cask:/workspace/_scratch/run-1/derivatives/accessibility/report.pdf/tagged.pdf",
-            "compliant": True, "passed_rules": 106, "failed_rules": 0, "mode": "inplace", "pages": 3,
-        }}},
-    }}]}
-
-    def fake_run(target, opts={}):
-        calls["run"].append((target, opts))
-        if isinstance(calls["result"], Exception):
-            raise calls["result"]
-        return calls["result"]
-    monkeypatch.setattr(workspace, "run", fake_run)
-    return calls
-
-
-def test_remediate_file_runs_in_scratch_and_copies_out(remediation):
-    result = workspace.remediate_file(
-        "cask:/bronze/g/c/report.pdf", "cask:/workspace/jdoe/r/output/report.pdf",
-        {"reporting_job_id": "run-1", "step_opts": {"tag-pdf": {"lang": "es"}}},
-    )
-
-    scratch = "cask:/workspace/_scratch/run-1"
-    assert remediation["copy"][0] == ("cask:/bronze/g/c/report.pdf", f"{scratch}/source/report.pdf", {"replace": True})
-    target, opts = remediation["run"][0]
-    assert target == scratch
-    assert opts["steps"] == ["alt-text", "tag-pdf"]
-    assert opts["files"] == ["report.pdf"]
-    assert opts["step_opts"] == {"tag-pdf": {"lang": "es"}}
-    assert opts["reporting_job_id"] == "run-1"
-    assert remediation["copy"][1] == (
-        f"{scratch}/derivatives/accessibility/report.pdf/tagged.pdf", "cask:/workspace/jdoe/r/output/report.pdf",
-        {"replace": True},
-    )
-    assert remediation["link"] == [("cask:/workspace/jdoe/r/output/report.pdf", "cask:/bronze/g/c/report.pdf",
-                                    {"relation": accessibility.TAGGED_PDF_LINK_RELATION})]
-    assert remediation["delete"] == [(scratch, {"directory": True})]
-    assert result == {
-        "status": "success", "input": "cask:/bronze/g/c/report.pdf",
-        "output": "cask:/workspace/jdoe/r/output/report.pdf", "scratch": scratch,
-        "compliant": True, "passed_rules": 106, "failed_rules": 0, "mode": "inplace",
-        "steps": {"alt-text": "success", "tag-pdf": "success"},
-    }
-
-
-def test_remediate_file_cleans_up_when_tag_pdf_fails(remediation):
-    remediation["result"]["items"][0]["steps"]["tag-pdf"] = {"status": "error", "error": "veraPDF crashed"}
-
-    with pytest.raises(RuntimeError, match="veraPDF crashed"):
-        workspace.remediate_file("cask:/a/in.pdf", "cask:/a/out.pdf", {"job_id": "j1"})
-
-    assert len(remediation["copy"]) == 1  # nothing copied out
-    assert remediation["link"] == []
-    assert remediation["delete"] == [("cask:/workspace/_scratch/j1", {"directory": True})]
-
-
-def test_remediate_file_cleans_up_when_run_raises_and_can_keep_scratch(remediation):
-    remediation["result"] = RuntimeError("every step failed")
-    with pytest.raises(RuntimeError, match="every step failed"):
-        workspace.remediate_file("cask:/a/in.pdf", "cask:/a/out.pdf", {"job_id": "j1"})
-    assert remediation["delete"] == [("cask:/workspace/_scratch/j1", {"directory": True})]
-
-    with pytest.raises(RuntimeError):
-        workspace.remediate_file("cask:/a/in.pdf", "cask:/a/out.pdf", {"job_id": "j2", "keep_scratch": True})
-    assert len(remediation["delete"]) == 1
-
-
-def test_remediate_file_requires_a_tagged_pdf(remediation):
-    remediation["result"]["items"][0]["steps"]["tag-pdf"] = {"skipped": "no pdf binaries"}
-    with pytest.raises(RuntimeError, match="no tagged PDF"):
-        workspace.remediate_file("cask:/a/in.pdf", "cask:/a/out.pdf", {"job_id": "j1"})
-
-
-@pytest.mark.parametrize("source,dest,opts", [
-    ("/local/in.pdf", "cask:/a/out.pdf", {}),
-    ("cask:/a/in.pdf", "/local/out.pdf", {}),
-    ("cask:/a/in.tif", "cask:/a/out.pdf", {}),
-    ("cask:/a/in.pdf", "cask:/a/out", {}),
-    ("cask:/a/in.pdf", "cask:/a/in.pdf", {}),
-    ("cask:/a/in.pdf", "cask:/a/out.pdf", {"steps": ["alt-text"]}),
-])
-def test_remediate_file_rejects_bad_input(remediation, source, dest, opts):
-    with pytest.raises(ValueError):
-        workspace.remediate_file(source, dest, opts)
-    assert remediation["copy"] == [] and remediation["run"] == []

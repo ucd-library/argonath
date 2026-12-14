@@ -19,7 +19,7 @@ REST client (API key + user's Keycloak token)      MCP client (user's Keycloak t
 2. Each PDF is launched straight away as its own `workspace_pdf_remediation` run, with
    `input` = `input/<file>.pdf` and `output` = `output/<file>.pdf`. The job is unpartitioned, so
    there's nothing to wait for. It runs the tools in a scratch folder
-   (`digtk workspace remediate`) and tags the run `remediation/result` with the veraPDF outcome.
+   (`digtk remediate-pdf run`) and tags the run `remediation/result` with the veraPDF outcome.
 3. Status is the runs' own Dagster status (QUEUED, STARTED, SUCCESS, FAILURE, CANCELED) plus
    that result tag. The folder has no `source/`, so it never becomes a workspace partition.
 4. The `bridge-cleanup` CronJob deletes requests past `expiresAt` (once their runs are done).

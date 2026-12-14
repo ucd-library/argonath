@@ -15,16 +15,15 @@ nested box/folder layout is one item per folder that holds files.
 This module owns the parts of that workflow that aren't plain resolution:
 staging a local folder in (stage(), via digtk.models.collection.add()'s
 `cask cp`), turning any accepted target into its items (resolve_targets()),
-running a chosen set of tool steps over them (run()), pulling outputs back to
-local disk for review (pull()), and remediating one PDF from anywhere in CaskFS
-to anywhere else (remediate_file()) through a throwaway scratch folder.
+running a chosen set of tool steps over them (run()), and pulling outputs back
+to local disk for review (pull()). Remediating one PDF from anywhere in CaskFS
+through a throwaway scratch folder lives in digtk.models.remediation.
 
 Usernames starting with "_" are reserved for system scratch space (see
 SCRATCH_USER): list_folders() skips them, so scratch folders never become
 Dagster workspace partitions.
 """
 import os
-import uuid
 
 from digtk.lib import fs, items, reporting, utils
 from digtk.models import accessibility, figures, ocr, split
@@ -34,20 +33,15 @@ from digtk.models import prep
 # One large page per listing — see digtk.lib.items._WORKSPACE_LS_OPTS.
 _LS_OPTS = {"limit": 10000}
 
-# Workspace "user" holding remediate_file()'s throwaway scratch folders. The
+# Workspace "user" holding digtk.models.remediation's throwaway scratch folders. The
 # leading "_" keeps it out of list_folders() (and so out of Dagster's partitions).
 SCRATCH_USER = "_scratch"
-
-# remediate_file()'s default steps: alt text first, so tag-pdf can use it.
-REMEDIATE_STEPS = ["alt-text", "tag-pdf"]
-
-# tag-pdf result fields remediate_file() reports.
-REMEDIATE_RESULT_FIELDS = ("compliant", "passed_rules", "failed_rules", "mode", "ocr_pages",
-                           "fonts_embedded", "fonts_not_embedded")
 
 # Every step `run()` can execute, in the order they always run: split before
 # OCR (so a human-reviewed split is available before anything else looks at the
 # pages), alt text before PDF tagging (tag_pdf reads alt-text.json back if present).
+# tag-pdf-pages is tag-pdf's cached per-page work (see
+# accessibility.prepare_tag_pdf_pages()), for page ranges run separately first.
 # Each entry: (callable, formats the item needs at least one binary of).
 STEPS = {
     "split-detect": (split.detect, {"image"}),
@@ -57,9 +51,13 @@ STEPS = {
     "alt-text": (accessibility.generate_alt_text, {"image", "pdf"}),
     "figures": (accessibility.detect_figures, {"image", "pdf"}),
     "pdf-build": (accessibility.build_pdf, {"image"}),
+    "tag-pdf-pages": (accessibility.prepare_tag_pdf_pages, {"pdf"}),
     "tag-pdf": (accessibility.tag_pdf, {"pdf"}),
 }
 STEP_ORDER = list(STEPS)
+
+# Steps that take another step's options (step_opts key) rather than their own.
+STEP_OPTS_FROM = {"tag-pdf-pages": "tag-pdf"}
 
 # Steps that work across a whole item folder rather than file by file —
 # split-spreads keeps one gutters.json and one set of contact sheets per item,
@@ -267,9 +265,12 @@ def run(target, opts={}):
         'files' (list[str], optional — only process these source filenames of
         each item; folder-level steps (FOLDER_STEPS) are skipped, and output
         naming still follows the whole item, so a per-file run writes the same
-        paths a whole-item run would), 'reporting_job_id' /
-        'reporting_collection' (see digtk.lib.reporting.track() — each
-        item/step pair, or item#file/step with 'files', gets its own
+        paths a whole-item run would), 'pages' (set[int], optional — only these
+        PDF page numbers, see prep.stage_pages(); needs 'files', and only
+        per-page steps make sense with it — tag-pdf-pages, not tag-pdf),
+        'reporting_job_id' / 'reporting_collection' (see
+        digtk.lib.reporting.track() — each item/step pair, or item#file/step
+        with 'files', or item#file@p1-5/step with 'pages', gets its own
         reporting.command row), plus stage()'s opts for a local-folder target.
     :returns: {"status": "success"|"partial", "items": [{"item": str, "ark": str|None,
         "steps": {step: step result | {"skipped": reason} | {"status": "error",
@@ -286,12 +287,17 @@ def run(target, opts={}):
     ordered = [s for s in STEP_ORDER if s in steps]
     step_opts = opts.get("step_opts") or {}
     files = set(opts.get("files") or [])
+    pages = set(opts.get("pages") or [])
+    if pages and not files:
+        raise ValueError("pages needs files: page numbers only make sense within one file")
 
     results = []
     for item in resolve_targets(target, opts):
         label = items.item_id(item)
         if files:
             label = f"{label}#{','.join(sorted(files))}"
+        if pages:
+            label = f"{label}@p{format_pages(pages)}"
         formats = _formats(item, files)
         item_result = {"item": label, "ark": item.ark, "steps": {}}
         for step in ordered:
@@ -302,12 +308,13 @@ def run(target, opts={}):
             if not formats & needs:
                 item_result["steps"][step] = {"skipped": f"no {'/'.join(sorted(needs))} binaries"}
                 continue
-            this_opts = {**step_opts.get(step, {}), **({"files": files} if files else {})}
+            own_opts = step_opts.get(STEP_OPTS_FROM.get(step, step), {})
+            this_opts = {**own_opts, **({"files": files} if files else {}), **({"pages": pages} if pages else {})}
             utils.log(f"{label}: {step}")
             try:
                 with reporting.track(
                     opts.get("reporting_job_id"), stage=step, item_id=label,
-                    collection=opts.get("reporting_collection"), options=step_opts.get(step, {}),
+                    collection=opts.get("reporting_collection"), options=own_opts,
                 ):
                     item_result["steps"][step] = fn(item, this_opts)
             except Exception as e:  # noqa: BLE001 — one step failing shouldn't stop the item's other steps
@@ -323,81 +330,41 @@ def run(target, opts={}):
     return {"status": status, "items": results}
 
 
-def remediate_file(source, dest, opts={}):
-    """Remediate one PDF anywhere in CaskFS into a tagged PDF anywhere else.
+def format_pages(pages):
+    """Format page numbers compactly — the inverse of parse_pages().
 
-    The tools work on items, so the PDF is copied (server side) into a scratch
-    workspace folder, /workspace/_scratch/[job id]/source/, run() does the
-    steps there, the tagged PDF is copied to `dest` with lineage back to
-    `source`, and the scratch folder is deleted, whether or not that worked.
-
-    :param str source: 'cask:/...' PDF to remediate. Left untouched.
-    :param str dest: 'cask:/...' path to write the tagged PDF to (replaced if it exists).
-    :param dict opts: 'steps' (list[str], default REMEDIATE_STEPS; must include
-        tag-pdf), 'step_opts' (see run()), 'job_id' (str, default
-        'reporting_job_id' or a random id — names the scratch folder),
-        'keep_scratch' (bool, default False — leave the scratch folder for
-        debugging), 'reporting_job_id' / 'reporting_collection' (see run()).
-    :returns: {"status": "success"|"partial", "input": source, "output": dest,
-        "scratch": str, **REMEDIATE_RESULT_FIELDS present in the tag-pdf result,
-        "steps": {step: "success"|"partial"|"skipped"|"error: ..."}}.
-    :rtype: dict
-    :raises ValueError: On a bad source/dest or step list.
-    :raises RuntimeError: If tag-pdf failed or produced no tagged PDF.
+    :param iterable[int] pages: Page numbers.
+    :returns: e.g. '1-5,9'.
+    :rtype: str
     """
-    if not (source.startswith("cask:/") and dest.startswith("cask:/")):
-        raise ValueError(f"input and output must both be cask:/ paths, got {source!r} -> {dest!r}")
-    if not source.lower().endswith(".pdf") or not dest.lower().endswith(".pdf"):
-        raise ValueError(f"input and output must both be .pdf files, got {source!r} -> {dest!r}")
-    if source.rstrip("/") == dest.rstrip("/"):
-        raise ValueError("output must not be the input")
-    steps = opts.get("steps") or REMEDIATE_STEPS
-    if "tag-pdf" not in steps:
-        raise ValueError(f"steps must include tag-pdf, got {steps}")
-
-    job_id = opts.get("job_id") or opts.get("reporting_job_id") or uuid.uuid4().hex[:12]
-    name = os.path.basename(source)
-    scratch = f"cask:{items.WORKSPACE_PREFIX}{SCRATCH_USER}/{job_id}"
-    try:
-        fs.copy(source, f"{scratch}/{items.WORKSPACE_SOURCE_DIR}/{name}", {"replace": True})
-        result = run(scratch, {
-            "steps": steps, "step_opts": opts.get("step_opts") or {}, "files": [name],
-            "reporting_job_id": opts.get("reporting_job_id"),
-            "reporting_collection": opts.get("reporting_collection"),
-        })
-        item_steps = result["items"][0]["steps"]
-        tag = item_steps.get("tag-pdf") or {}
-        if tag.get("status") == "error":
-            raise RuntimeError(f"tag-pdf failed: {tag['error']}")
-        pdf = (tag.get("pdfs") or {}).get(name) or {}
-        if not pdf.get("path"):
-            raise RuntimeError(f"tag-pdf produced no tagged PDF for {name}")
-
-        utils.log(f"{name}: tagged PDF -> {dest}")
-        fs.copy(pdf["path"], dest, {"replace": True})
-        fs.add_derivative_link(dest, source, {"relation": accessibility.TAGGED_PDF_LINK_RELATION})
-    finally:
-        if opts.get("keep_scratch"):
-            utils.log(f"keeping scratch folder {scratch}")
+    ranges = []
+    for page in sorted(set(pages)):
+        if ranges and page == ranges[-1][1] + 1:
+            ranges[-1][1] = page
         else:
-            try:
-                fs.delete(scratch, {"directory": True})
-            except Exception as e:  # noqa: BLE001 — don't mask the real error; scratch is just litter
-                utils.warn(f"could not delete scratch folder {scratch}: {e}")
+            ranges.append([page, page])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
 
-    summary = {}
-    for step, step_result in item_steps.items():
-        if "skipped" in step_result:
-            summary[step] = "skipped"
-        elif step_result.get("status") == "error":
-            summary[step] = f"error: {step_result['error']}"
-        else:
-            summary[step] = step_result.get("status", "success")
-    return {
-        "status": result["status"], "input": source, "output": dest, "scratch": scratch,
-        **{field: pdf[field] for field in REMEDIATE_RESULT_FIELDS if field in pdf},
-        "steps": summary,
-    }
+
+def parse_pages(spec):
+    """Parse a page selection like '3' or '1-5,9'.
+
+    :param str spec: Comma-separated 1-indexed page numbers and inclusive ranges.
+    :returns: Page numbers.
+    :rtype: set[int]
+    :raises ValueError: On anything else (empty, zero/negative, a reversed range).
+    """
+    pages = set()
+    for part in (spec or "").split(","):
+        part = part.strip()
+        first, dash, last = part.partition("-")
+        if not first.isdigit() or (dash and not last.isdigit()):
+            raise ValueError(f"bad page selection {spec!r} (use e.g. 3 or 1-5,9)")
+        first, last = int(first), int(last or first)
+        if first < 1 or last < first:
+            raise ValueError(f"bad page range {part!r} in {spec!r}")
+        pages.update(range(first, last + 1))
+    return pages
 
 
 def pull(path, local_dir, opts={}):

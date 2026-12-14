@@ -74,6 +74,12 @@ def fake_derivative(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def fake_source_sha(monkeypatch):
+    """The staged sources are fake paths; fingerprint them by name."""
+    monkeypatch.setattr(accessibility, "_file_sha1", lambda path: f"sha1-of-{path.rsplit('/', 1)[-1]}")
+
+
+@pytest.fixture(autouse=True)
 def scanned_pdfs(monkeypatch):
     """Fake PDFs read as all-scan pages, so 'auto' mode rebuilds them."""
     monkeypatch.setattr(pdf_inplace, "text_pages", lambda path: [False] * PDF_PAGE_COUNT)
@@ -98,6 +104,8 @@ def fake_prep(monkeypatch):
             base = {"source_path": path, "filename": filename, "stem": stem}
             if ext == "pdf" and "pdf" in formats:
                 for i in range(PDF_PAGE_COUNT):
+                    if opts.get("pages") and i + 1 not in opts["pages"]:
+                        continue
                     pages.append({**base, "kind": "pdf", "page_no": i + 1, "count": PDF_PAGE_COUNT,
                                   "page_tag": f"page-{i:03d}", "local_path": f"{tmp_dir}/{stem}-{i}.tif",
                                   "pdf_path": f"{tmp_dir}/{filename}"})
@@ -606,7 +614,7 @@ def test_generate_alt_text_files_opt_keeps_whole_item_naming(monkeypatch, fake_d
 
     assert set(result["images"]) == {"photo-b.tiff"}
     assert [w["rel_path"] for w in fake_derivative] == ["box-1/folder-3/accessibility/photo-b-alt-text.json"]
-    assert fake_prep["stage_pages"] == [{"files": {"photo-b.tiff"}}]
+    assert fake_prep["stage_pages"] == [{"files": {"photo-b.tiff"}, "pages": None}]
 
 
 def test_tag_pdf_files_opt_only_tags_that_pdf(monkeypatch, fake_derivative, fake_pdf_pipeline, fake_prep):
@@ -1052,6 +1060,7 @@ def fake_figures(monkeypatch):
     calls = {"page_figures": [], "appended": []}
 
     def fake_page_figures(item, page, image, opts={}):
+        image = image() if callable(image) else image  # lazy, as the real one resolves it
         calls["page_figures"].append({"page": page, "image": image, "opts": opts})
         return [CHART_RECORD], page["page_no"] == 2  # page 2 freshly detected
     monkeypatch.setattr(figures, "page_figures", fake_page_figures)
@@ -1163,3 +1172,223 @@ def test_unknown_geometry_raises(monkeypatch):
     _stub_lookups(monkeypatch, PDF_ITEM)
     with pytest.raises(ValueError, match="unknown geometry"):
         accessibility.tag_pdf(ARK, opts={"geometry": "ruler"})
+
+
+# --- text-layer cache and prepare_tag_pdf_pages ---------------------------------
+
+TEXT_LAYER_1 = "item/accessibility/document.pdf/1/text-layer.json"
+TEXT_LAYER_2 = "item/accessibility/document.pdf/2/text-layer.json"
+
+
+def _serve_writes(written, extra=None):
+    """fs.read stub serving every derivative fake_derivative has written (latest
+    wins), plus `extra`; anything else raises FileNotFoundError."""
+    def fake_read(path):
+        if extra and path in extra:
+            return extra[path]
+        for w in reversed(written):
+            base = (f"cask:/workspace/{w['opts']['group']}/{w['collection']}" if w["type"] == "workspace"
+                    else f"cask:/silver/{w['opts']['group']}/{w['collection']}/{w['opts']['time']}")
+            if f"{base}/{w['rel_path']}" == path:
+                return w["data"]
+        raise FileNotFoundError(path)
+    return fake_read
+
+
+def _text_layer_writes(written):
+    return [w["rel_path"] for w in written if w["rel_path"].endswith("text-layer.json")]
+
+
+def test_tag_pdf_caches_each_pages_text_layer(monkeypatch, fake_derivative, fake_pdf_pipeline):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+
+    accessibility.tag_pdf(ARK)
+
+    assert _text_layer_writes(fake_derivative) == [TEXT_LAYER_1, TEXT_LAYER_2]
+    cache = next(w for w in fake_derivative if w["rel_path"] == TEXT_LAYER_1)
+    assert cache["opts"]["link_relation"] == accessibility.TEXT_LAYER_LINK_RELATION
+    assert cache["source_files"] == ["cask:/bronze/g/c/latest/item/document.pdf"]
+    doc = json.loads(cache["data"])
+    assert doc["words"] == [{"text": "hi", "bbox": [0, 0, 10, 10], "conf": 90.0}]
+    assert doc["deskew"] is False and doc["reused"] is False
+
+
+def test_tag_pdf_reuses_cached_text_layers_without_ocr(monkeypatch, fake_derivative, fake_pdf_pipeline, fake_prep):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+    accessibility.tag_pdf(ARK, opts={"enhance": "gray"})
+    first = fake_pdf_pipeline["build_searchable_pdf"]
+    monkeypatch.setattr(fs, "read", _serve_writes(fake_derivative))
+    tesseract_calls = _no_tesseract(monkeypatch)
+    fake_prep["ocr_image"].clear()
+    fake_prep["display_image"].clear()
+
+    # strict only affects tagging, so the cache still counts
+    result = accessibility.tag_pdf(ARK, opts={"enhance": "gray", "strict": True})
+
+    assert tesseract_calls == [] and fake_prep["ocr_image"] == []
+    assert fake_pdf_pipeline["build_searchable_pdf"]["words_per_page"] == first["words_per_page"]
+    # The display render is still made, from the cached deskew.
+    assert [(c["opts"]["deskew"], c["opts"]["enhance"]) for c in fake_prep["display_image"]] == [(False, "gray")] * 2
+    assert _text_layer_writes(fake_derivative) == [TEXT_LAYER_1, TEXT_LAYER_2]  # not rewritten
+    assert result["pdfs"]["document.pdf"]["compliant"] is True
+
+
+def test_tag_pdf_redoes_text_layers_cached_with_other_ocr_settings(monkeypatch, fake_derivative, fake_pdf_pipeline):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+    accessibility.tag_pdf(ARK)
+    monkeypatch.setattr(fs, "read", _serve_writes(fake_derivative))
+    fake_pdf_pipeline["run_tesseract"].clear()
+
+    accessibility.tag_pdf(ARK, opts={"enhance": "gray"})
+
+    assert len(fake_pdf_pipeline["run_tesseract"]) == 2
+    assert _text_layer_writes(fake_derivative) == [TEXT_LAYER_1, TEXT_LAYER_2] * 2
+
+
+def test_tag_pdf_redoes_text_layers_when_the_source_changes(monkeypatch, fake_derivative, fake_pdf_pipeline):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+    accessibility.tag_pdf(ARK)
+    monkeypatch.setattr(fs, "read", _serve_writes(fake_derivative))
+    monkeypatch.setattr(accessibility, "_file_sha1", lambda path: "a-new-scan")
+    fake_pdf_pipeline["run_tesseract"].clear()
+
+    accessibility.tag_pdf(ARK)
+
+    assert len(fake_pdf_pipeline["run_tesseract"]) == 2
+
+
+def test_tag_pdf_redoes_text_layers_when_the_ocr_step_reran(monkeypatch, fake_derivative, fake_pdf_pipeline):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    ocr_outputs = _ocr_outputs(record={"deskew": False})
+    monkeypatch.setattr(fs, "read", _serve_writes(fake_derivative, ocr_outputs))
+    _no_tesseract(monkeypatch)
+    accessibility.tag_pdf(ARK)
+    assert _texts(fake_pdf_pipeline["build_searchable_pdf"]["words_per_page"]) == [["The", "hrown", "dog"]] * 2
+
+    for tag in ("page-000", "page-001"):
+        ocr_outputs[f"{TEXT_DIR_PATH}/{tag}/ocr.hocr"] = HOCR_PAGE.replace("hrown", "brown").encode()
+    accessibility.tag_pdf(ARK)
+
+    assert _texts(fake_pdf_pipeline["build_searchable_pdf"]["words_per_page"]) == [["The", "brown", "dog"]] * 2
+
+
+def test_prepare_tag_pdf_pages_caches_only_the_requested_pages(monkeypatch, fake_derivative, fake_pdf_pipeline, fake_prep):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _serve_writes(fake_derivative))
+
+    result = accessibility.prepare_tag_pdf_pages(ARK, opts={"pages": {2}})
+
+    assert fake_prep["stage_pages"][-1]["pages"] == {2}
+    assert _text_layer_writes(fake_derivative) == [TEXT_LAYER_2]
+    assert result["status"] == "success"
+    assert result["pdfs"] == {"document.pdf": {"pages": {"2": {"text_layer": "built"}}}}
+    assert not any(w["rel_path"].endswith("tagged.pdf") for w in fake_derivative)
+
+    # tag_pdf() then only OCRs the page that wasn't prepared.
+    fake_pdf_pipeline["run_tesseract"].clear()
+    accessibility.tag_pdf(ARK)
+    assert [p.rsplit("/", 1)[-1] for p in fake_pdf_pipeline["run_tesseract"]] == ["document-0.tif-prep.jpg"]
+
+
+def test_prepare_tag_pdf_pages_then_tag_pdf_matches_tag_pdf_alone(monkeypatch, fake_derivative, fake_pdf_pipeline):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    current_layout = {"version": layout.LAYOUT_VERSION, "blocks": []}
+    monkeypatch.setattr(layout, "page_layout", lambda image, opts={}: current_layout)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+    accessibility.tag_pdf(ARK, opts={"tables": True})
+    alone = dict(fake_pdf_pipeline["build_searchable_pdf"]), dict(fake_pdf_pipeline["tag_scan_pdf"])
+
+    fake_derivative.clear()
+    monkeypatch.setattr(fs, "read", _serve_writes(fake_derivative))
+    accessibility.prepare_tag_pdf_pages(ARK, opts={"tables": True, "pages": {1}})
+    accessibility.prepare_tag_pdf_pages(ARK, opts={"tables": True, "pages": {2}})
+    monkeypatch.setattr(layout, "page_layout", lambda image, opts={}: pytest.fail("layout should be cached"))
+    tesseract_calls = _no_tesseract(monkeypatch)
+    accessibility.tag_pdf(ARK, opts={"tables": True})
+
+    assert tesseract_calls == []
+    assert fake_pdf_pipeline["build_searchable_pdf"]["words_per_page"] == alone[0]["words_per_page"]
+    assert fake_pdf_pipeline["tag_scan_pdf"]["title"] == alone[1]["title"]
+    assert fake_pdf_pipeline["tag_scan_pdf"]["opts"]["layouts"] == alone[1]["opts"]["layouts"]
+
+
+def test_tag_pdf_with_cached_layouts_makes_no_vision_images(monkeypatch, fake_derivative, fake_pdf_pipeline, fake_prep):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _serve_writes(fake_derivative))
+    monkeypatch.setattr(layout, "page_layout",
+                        lambda image, opts={}: {"version": layout.LAYOUT_VERSION, "blocks": []})
+    accessibility.prepare_tag_pdf_pages(ARK, opts={"tables": True})
+    fake_prep["vision_image"].clear()
+
+    accessibility.tag_pdf(ARK, opts={"tables": True})
+
+    assert fake_prep["vision_image"] == []
+
+
+def test_prepare_tag_pdf_pages_in_place_skips_pages_with_text(monkeypatch, fake_derivative, fake_pdf_pipeline, fake_prep, fake_inplace):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _serve_writes(fake_derivative))
+
+    result = accessibility.prepare_tag_pdf_pages(ARK)
+
+    assert result["pdfs"]["document.pdf"]["pages"] == {
+        "1": {"text_layer": "page has text"}, "2": {"text_layer": "built"}}
+    assert _text_layer_writes(fake_derivative) == [TEXT_LAYER_2]
+    assert fake_prep["display_image"] == []  # flat: no display render
+    assert json.loads(fake_derivative[-1]["data"])["deskew"] is False
+
+    tesseract_calls = _no_tesseract(monkeypatch)
+    accessibility.tag_pdf(ARK)
+    assert tesseract_calls == []
+    assert fake_inplace["layer"]["pages"][1]["words"] == [{"text": "hi", "bbox": [0, 0, 10, 10], "conf": 90.0}]
+
+
+def test_prepare_tag_pdf_pages_keeps_going_past_a_failed_page(monkeypatch, fake_derivative, fake_pdf_pipeline):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _serve_writes(fake_derivative))
+
+    def flaky(image_path, output_base, opts={}):
+        if "document-0" in image_path:
+            raise RuntimeError("tesseract crashed")
+        return {"hocr_path": output_base + ".hocr", "txt_path": output_base + ".txt", "confidence": 90.0}
+    monkeypatch.setattr(ocr_utils, "run_tesseract", flaky)
+
+    result = accessibility.prepare_tag_pdf_pages(ARK)
+
+    assert result["status"] == "partial"
+    assert result["failed"] == [{"file": "document.pdf", "page": 1, "stage": "tag-pdf-pages",
+                                 "error": "tesseract crashed"}]
+    assert list(result["pdfs"]["document.pdf"]["pages"]) == ["2"]
+
+
+def test_prepare_tag_pdf_pages_raises_when_every_page_fails(monkeypatch, fake_derivative, fake_pdf_pipeline):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _serve_writes(fake_derivative))
+    monkeypatch.setattr(ocr_utils, "run_tesseract", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+
+    with pytest.raises(RuntimeError, match="failed for all 2 page"):
+        accessibility.prepare_tag_pdf_pages(ARK)
+
+
+def test_prepare_tag_pdf_pages_raises_without_pdfs(monkeypatch):
+    _stub_lookups(monkeypatch, ITEM)
+    with pytest.raises(ValueError, match="no PDF binaries"):
+        accessibility.prepare_tag_pdf_pages(ARK)
+
+
+def test_prepare_tag_pdf_pages_figures_review_only_for_whole_documents(monkeypatch, fake_derivative, fake_pdf_pipeline, fake_figures):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _serve_writes(fake_derivative))
+
+    result = accessibility.prepare_tag_pdf_pages(ARK, opts={"figures": True, "pages": {2}})
+    assert result["pdfs"]["document.pdf"]["pages"]["2"]["figures"] == 1
+    assert fake_figures["appended"] == []  # a page subset leaves the review CSV alone
+
+    accessibility.prepare_tag_pdf_pages(ARK, opts={"figures": True})
+    assert [filename for filename, _ in fake_figures["appended"]] == ["document.pdf"]
+    assert fake_figures["page_figures"][-1]["opts"]["title"] == METADATA["title"]
+

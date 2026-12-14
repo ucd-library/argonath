@@ -6,7 +6,7 @@ Samwise) that need no tracking beyond the run's own status.
 
 Unpartitioned and a single op, so a launch runs straight away: no partition
 to register, no sensor to wait for. remediate_pdf shells out to
-`digtk workspace remediate <input> <output>` (digtk.models.workspace.remediate_file()),
+`digtk remediate-pdf run <input> <output>` (digtk.models.remediation.run()),
 which copies the PDF into a scratch workspace folder
 (/workspace/_scratch/<run id>, which never becomes a workspace partition),
 runs alt text and tag-pdf there, copies the tagged PDF to the output with
@@ -33,7 +33,7 @@ _RESULT_TAG_MAX_LENGTH = 4000
 
 
 def remediate_command(config, run_id):
-    """The `digtk workspace remediate` command for a config.
+    """The `digtk remediate-pdf run` command for a config.
 
     :param PdfRemediationConfig config: The run's config.
     :param str run_id: Dagster run id — names the scratch folder and the reporting rows.
@@ -48,7 +48,7 @@ def remediate_command(config, run_id):
     steps = ticked(config, FILE_STEP_FIELDS)
     if "tag-pdf" not in steps:
         raise ValueError("tag_pdf must be on")
-    cmd = ["digtk", "workspace", "remediate", config.input, config.output, "--steps", ",".join(steps)]
+    cmd = ["digtk", "remediate-pdf", "run", config.input, config.output, "--steps", ",".join(steps)]
     if config.keep_scratch:
         cmd.append("--keep-scratch")
     return cmd + option_args(config) + ["--reporting-job-id", run_id, "--reporting-collection", "remediation"]
@@ -57,7 +57,7 @@ def remediate_command(config, run_id):
 def result_tag(result):
     """The remediation/result tag value: the command's result minus its paths.
 
-    :param dict result: `digtk workspace remediate`'s parsed JSON result.
+    :param dict result: `digtk remediate-pdf run`'s parsed JSON result.
     :returns: Compact JSON.
     :rtype: str
     """
