@@ -322,7 +322,10 @@ every page and writes alt text for each one.
 - **Cost:** one Samwise call per page to find the figures, then one per informative
   figure to describe it.
 - **Long descriptions:** charts, diagrams and maps also get a long description, since
-  WCAG wants their information available, not just their existence.
+  WCAG wants their information available, not just their existence. So does any other
+  figure with labeled parts, callouts or form fields that its alt text can't hold.
+- **Small illustrations:** each small picture beside the paragraph it illustrates (a
+  step, a hand signal, a part) is its own figure, described in terms of that text.
 - **Outputs:** per page, `figures.json` and a crop of each figure, under
   `accessibility/<file>/<page>/` (or `accessibility/<file>/` for an image). Each source
   file also gets `accessibility/<file>/figure-review.csv`, one row per figure.
@@ -344,6 +347,8 @@ then on.
 - **Text inside:** axis labels and other text inside the box stay searchable and are
   read as part of the figure.
 - **Reading order:** the figure is read where it sits on the page.
+- **Several figures in one image:** when the PDF places a sheet of illustrations as a
+  single picture, each figure is tagged with its own part of it.
 - **Pages not yet run** through `figures` are detected at tagging time. They won't get
   `--collection-context` then, so run `figures` first for collections that need it.
 - **Box placement on rebuilt pages:** boxes are found on the unrotated page render. A
@@ -935,7 +940,7 @@ control the behavior. Set each one with an env var, or persist it with
 
 | Setting | Env var | Default | Meaning |
 |---|---|---|---|
-| `samwise.llm_model` | `DIGTK_SAMWISE_LLM_MODEL` | `qwen3.8-fp8-fast:27b` | Vision/chat model. A "Model not found" (400) error means Samwise no longer serves this name; requests Samwise rejects (4xx) fail at once instead of retrying. |
+| `samwise.llm_model` | `DIGTK_SAMWISE_LLM_MODEL` | `qwen3.8-fp8-fast:27b` | Vision/chat model. A "Model not found" (400) error means Samwise no longer serves this name; requests Samwise rejects (4xx) fail at once instead of retrying, except a 400 that only relays Samwise's own trouble reaching the model ("InternalServerError ... Connection error"), which is retried. |
 | `samwise.read_timeout_s` | `DIGTK_SAMWISE_READ_TIMEOUT_S` | 180 | Give up when Samwise has sent nothing for this long (a stalled backend), then retry. |
 | `samwise.max_call_s` | `DIGTK_SAMWISE_MAX_CALL_S` | 900 | Overall cap on one call. Hitting it is not retried, and in OCR/alt-text that page is skipped and reported. |
 | `samwise.retries` | `DIGTK_SAMWISE_RETRIES` | 6 | Attempts per call for connection errors or stalls. |

@@ -48,6 +48,19 @@ WHOLE_PAGE = [0.0, 0.0, 1.0, 1.0]
 _PAD = 0.008      # grow boxes by this page share
 _MIN_SIDE = 0.03  # drop boxes thinner than this
 _CROP_MAX_PX = 1024
+# Room for a page of many small illustrations (~40 figures); a list cut off
+# mid-way doesn't parse and the page would be left without figures.
+_DETECT_MAX_TOKENS = 4000
+# Crops come from the source PDF page where there is one, not from the page
+# image detection ran on: at that image's ~1024px width a small illustration
+# is ~130px across, too little for the model to describe it.
+_SOURCE_DPI_MAX = 600
+_ASPECT_TOLERANCE = 0.02  # page image vs PDF page: beyond this, boxes may not map
+_NEARBY_MAX_CHARS = 600
+_FIG_NUMBER = re.compile(r"fig(?:ure)?\.?\s*(\d+(?:[-.–]\d+)*[a-z]?)", re.IGNORECASE)
+# sentence breaks, but not after the "Fig." of a citation
+_SENTENCE_END = re.compile(r"(?<=[.!?])(?<!fig\.)(?<!figs\.)\s+", re.IGNORECASE)
+_CAPTION_LIKE = re.compile(r"(fig(ure)?|plate|chart|map|illustration)\.?\s*\d", re.IGNORECASE)
 
 FIGURES_LINK_RELATION = f"{ARGONATH_NS}figuresOf"
 FIGURE_CROP_LINK_RELATION = f"{ARGONATH_NS}figureCropOf"
@@ -56,12 +69,15 @@ REVIEW_LINK_RELATION = f"{ARGONATH_NS}figureReviewOf"
 REVIEW_FIELDS = ["page", "n", "kind", "decorative", "bbox", "caption",
                  "alt", "long_description", "flag", "notes", "crop"]
 
-_DETECT_PROMPT = """You are preparing this scanned page for accessibility tagging. Find every FIGURE on the page: photographs, charts, graphs, diagrams, maps, drawings, illustrations, logos and decorative ornaments. Do NOT include data tables, running text, headings, equations or page numbers.
+_DETECT_PROMPT = """You are preparing this document page for accessibility tagging. Find every FIGURE on the page: photographs, charts, graphs, diagrams, maps, drawings, illustrations, logos and decorative ornaments. Do NOT include data tables, running text, headings, equations or page numbers.
+
+Small pictures count. Instruction manuals, textbooks and catalogs often place many small illustrations beside or between the paragraphs they illustrate (a step-by-step drawing, a hand signal, a part, a symbol or icon). Return EACH such picture as its own figure with its own tight box, even when the neighbouring text already explains it and even when one caption covers the whole group. Never skip a picture because it is small, repeated, or described nearby, and never merge separate pictures into one box.
 
 For each figure return:
-- "bbox": [x0, y0, x1, y1] — the figure's bounding box INCLUDING its axis labels and legend but EXCLUDING its caption, in 0-1000 normalized page coordinates (0,0 = top-left)
-- "kind": one of "photo", "chart", "diagram", "map", "drawing", "logo", "ornament"
-- "caption": the printed caption or title text next to it, if any (verbatim, else "")
+- "bbox": [x0, y0, x1, y1] — the figure's bounding box INCLUDING its axis labels, legend and part labels but EXCLUDING its caption and any paragraph text beside it, in 0-1000 normalized page coordinates (0,0 = top-left)
+- "kind": one of "photo", "chart", "diagram", "map", "drawing", "logo", "ornament". Use "diagram" for a drawing or photo with labeled parts, callouts or flow lines (a schematic, an exploded view, a cutaway, a filled-in or blank form); a plain illustration of an action or object is a "drawing"
+- "caption": the printed caption or title of this figure (e.g. "Figure 4-1 BASIC FUEL SYSTEM."), verbatim, else "". When one caption covers several figures, give it to the first of them only. Never words from a paragraph
+- "label": for a figure with no caption of its own, the few words of nearby text that say what it illustrates (e.g. a paragraph's bold lead-in such as "Start the Engine"), else ""
 - "decorative": true only if the figure conveys no information (an ornament, a rule, or a logo whose wording already appears as page text)
 
 Return ONLY JSON: {"figures": [...]}. If the page has no figures: {"figures": []}"""
@@ -73,7 +89,9 @@ def _describe_prompt(kind, caption, opts):
     :param str kind: Figure kind.
     :param str caption: Its printed caption, or ''.
     :param dict opts: alt_utils.build_alt_prompt() opts, plus 'title',
-        'page' ((n, total)) and 'comic' (bool).
+        'page' ((n, total)), 'comic' (bool), 'label' (str — the nearby
+        text an uncaptioned figure illustrates, see detect()) and 'nearby'
+        (str — what the page's own text says about it, see nearby_text()).
     :rtype: str
     """
     comic = opts.get("comic")
@@ -84,7 +102,24 @@ def _describe_prompt(kind, caption, opts):
         "understanding of the figure — what is plotted or depicted, axes/units, the "
         "trend or relationship, and any labeled values — so a reader who cannot see it "
         "gets the same information. Do not repeat the caption."
-        if _wants_long(kind, opts) else '\nSet "long_description" to null.')
+        if _wants_long(kind, opts) else
+        '\nSet "long_description" to null, unless the figure carries labeled parts, callouts, '
+        "data, form fields or steps that the alt cannot hold: then write 2-5 sentences giving "
+        "that information, so a reader who cannot see it gets the same content. Do not repeat "
+        "the caption.")
+    nearby = "" if comic else (opts.get("nearby") or "")
+    nearby_line = (f"\nWhat the page says about it (use this to understand what the figure is and "
+                   f"to get it right; the reader already has this text, so do not copy its "
+                   f"sentences): \"{nearby}\"" if nearby else "")
+    label = opts.get("label")
+    label_line = (
+        f"\nNearby text it illustrates: {label}. The figure pictures that item (a signal, a step, "
+        "a part, a control); it is not the item itself, and the person or thing shown is not "
+        "carrying it out. Write the alt as what kind of picture it is and what it is for, then "
+        "what is visibly shown: the pose, motion, arrows or parts. Pattern: \"<kind of thing> for "
+        "<item>: <what the picture shows>.\" For example \"Hand signal for lower the boom: arm "
+        "out, thumb pointing down.\" or \"Step 3, seating the gasket: thumbs pressing it into "
+        "the groove.\"" if label else "")
     transcribe = ("If short text in the figure is significant and legible, quote it exactly."
                   if opts.get("transcribe_text", True) and not comic
                   else "Do not transcribe visible text.")
@@ -95,9 +130,9 @@ def _describe_prompt(kind, caption, opts):
 
 Collection context: {opts.get("collection_context") or "(none provided)"}
 Document: {opts.get("title") or "(untitled)"}.{page_line}
-Printed caption (context only — do not repeat it): {caption or "(none)"}
+Printed caption (context only — do not repeat it): {caption or "(none)"}{label_line}{nearby_line}
 
-Write "alt": one sentence, at most {max_chars} characters, stating the figure's essential content. Never begin with "image of", "chart of", "picture of" or similar. {transcribe}
+Write "alt": one sentence, at most {max_chars} characters, stating the figure's essential content. Never begin with "image of", "chart of", "picture of" or similar. Give what the figure is there to tell the reader, not incidental detail (clothing, drawing style, logos on a shirt). {transcribe}
 Tone: {opts.get("tone", "neutral, factual")}. Follow {opts.get("language", "en-US")} conventions. {extra}{long_ask}
 
 Return ONLY a JSON object: {{"alt": "...", "long_description": "..." or null}}"""
@@ -167,11 +202,13 @@ def detect(image, opts={}):
 
     :param image: Page image path or ai.Image.
     :param dict opts: 'model' passed to the chat call.
-    :returns: [{'bbox' (fractions), 'kind', 'caption', 'decorative'}], or
-        None when the output can't be parsed (don't cache that).
+    :returns: [{'bbox' (fractions), 'kind', 'caption', 'label', 'decorative'}],
+        or None when the output can't be parsed (don't cache that). 'label' is
+        the nearby text an uncaptioned figure illustrates: context for
+        describe(), never claimed as a /Caption by the tagger.
     :rtype: list[dict]|None
     """
-    chat_opts = {"image": image, "max_tokens": 1500, "temperature": 0.0}
+    chat_opts = {"image": image, "max_tokens": _DETECT_MAX_TOKENS, "temperature": 0.0}
     if opts.get("model"):
         chat_opts["model"] = opts["model"]
     figs = _parse_figure_list(ai.chat_completion(_DETECT_PROMPT, chat_opts))
@@ -187,7 +224,13 @@ def detect(image, opts={}):
         kind = str(f.get("kind") or "drawing").lower()
         if kind not in KINDS:
             kind = "drawing"
-        out.append({"bbox": box, "kind": kind, "caption": str(f.get("caption") or "").strip(),
+        caption = str(f.get("caption") or "").strip()
+        label = str(f.get("label") or "").strip()
+        if not caption and _CAPTION_LIKE.match(label):
+            caption, label = label, ""  # a numbered caption filed as a label
+        if caption and any(o["caption"] == caption for o in out):
+            caption, label = "", caption  # shared caption: the first figure keeps it
+        out.append({"bbox": box, "kind": kind, "caption": caption, "label": label,
                     "decorative": bool(f.get("decorative")) or kind == "ornament"})
     return out
 
@@ -212,6 +255,112 @@ def crop(image_path, bbox, opts={}):
         zoom = native * min(1.0, opts.get("max_px", _CROP_MAX_PX) / longest_px)
         pix = page.get_pixmap(clip=clip, matrix=pymupdf.Matrix(zoom, zoom))
         return ai.Image(data=pix.tobytes("jpeg"), mimetype="image/jpeg")
+
+
+def source_crop(page, image, bbox, opts={}):
+    """JPEG of a figure, from the sharpest source the page has.
+
+    A PDF page is rendered straight from the PDF at up to _SOURCE_DPI_MAX, so
+    a small illustration arrives with enough pixels to describe; an image
+    page uses its staged original. Falls back to crop() of the page image
+    when there is no better source, or when its shape differs from the page
+    image's (the boxes were found on that image, and may not map).
+
+    :param dict page: A prep.stage_pages() entry.
+    :param str image: The local page image detection ran on.
+    :param list[float] bbox: Region in page fractions.
+    :param dict opts: 'max_px' (int, default 1024).
+    :rtype: ai.Image
+    """
+    max_px = opts.get("max_px", _CROP_MAX_PX)
+    try:
+        seen = pymupdf.Pixmap(image)
+        aspect = seen.width / seen.height
+        if page.get("kind") == "pdf" and page.get("pdf_path"):
+            with pymupdf.open(page["pdf_path"]) as doc:
+                pg = doc[(page.get("page_no") or 1) - 1]
+                r = pg.rect
+                if abs(r.width / r.height - aspect) <= _ASPECT_TOLERANCE * aspect:
+                    clip = pymupdf.Rect(r.x0 + bbox[0] * r.width, r.y0 + bbox[1] * r.height,
+                                        r.x0 + bbox[2] * r.width, r.y0 + bbox[3] * r.height)
+                    zoom = min(max_px / max(clip.width, clip.height, 1.0), _SOURCE_DPI_MAX / 72.0)
+                    pix = pg.get_pixmap(clip=clip, matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+                    return ai.Image(data=pix.tobytes("jpeg"), mimetype="image/jpeg")
+        local = page.get("local_path")
+        if local and local != image:
+            full = pymupdf.Pixmap(local)
+            if full.width > seen.width and \
+                    abs(full.width / full.height - aspect) <= _ASPECT_TOLERANCE * aspect:
+                return crop(local, bbox, opts)
+    except Exception:  # noqa: BLE001 — an unreadable source just means the plain crop
+        pass
+    return crop(image, bbox, opts)
+
+
+def page_text_blocks(page):
+    """The text blocks of a PDF page that has a text layer, with where they sit.
+
+    :param dict page: A prep.stage_pages() entry.
+    :returns: [(bbox in page fractions, text with whitespace collapsed)]; []
+        for an image page, a scan without text, or an unreadable PDF.
+    :rtype: list[tuple]
+    """
+    if page.get("kind") != "pdf" or not page.get("pdf_path"):
+        return []
+    try:
+        with pymupdf.open(page["pdf_path"]) as doc:
+            pg = doc[(page.get("page_no") or 1) - 1]
+            r = pg.rect
+            out = []
+            for x0, y0, x1, y1, text, _no, block_type in pg.get_text("blocks"):
+                text = " ".join(str(text).split())
+                if block_type != 0 or not text:
+                    continue
+                out.append(([(x0 - r.x0) / r.width, (y0 - r.y0) / r.height,
+                             (x1 - r.x0) / r.width, (y1 - r.y0) / r.height], text))
+            return out
+    except Exception:  # noqa: BLE001 — context is optional
+        return []
+
+
+def nearby_text(blocks, fig, max_chars=_NEARBY_MAX_CHARS):
+    """What the page's own text says about a figure, as context for describe().
+
+    Two sources, both exact rather than guessed from geometry: the paragraph
+    that starts with the figure's label (the nearest one, when several match),
+    and every sentence that cites its figure number ("see Fig. 4-1").
+
+    :param list[tuple] blocks: page_text_blocks() result.
+    :param dict fig: A detect() record ('bbox', 'caption', 'label').
+    :param int max_chars: Cap on the returned text.
+    :returns: The text, or '' when the page says nothing findable about it.
+    :rtype: str
+    """
+    parts = []
+    label = " ".join((fig.get("label") or "").split()).rstrip(":.").lower()
+    if label:
+        cx, cy = (fig["bbox"][0] + fig["bbox"][2]) / 2, (fig["bbox"][1] + fig["bbox"][3]) / 2
+        hits = [(abs((b[0] + b[2]) / 2 - cx) + abs((b[1] + b[3]) / 2 - cy), text)
+                for b, text in blocks if label in text.lower()]
+        if hits:
+            text = min(hits)[1]
+            parts.append(text[text.lower().index(label):][:max_chars])
+    caption = " ".join((fig.get("caption") or "").split())
+    if not caption:
+        # one caption over a group of small pictures says what they all are
+        above = [(fig["bbox"][1] - b[1], text) for b, text in blocks
+                 if _CAPTION_LIKE.match(text) and b[1] <= fig["bbox"][1]]
+        if above:
+            parts.insert(0, f"[Caption for the group this figure belongs to: {min(above)[1][:200]}]")
+    number = _FIG_NUMBER.search(caption)
+    if number:
+        cites = re.compile(rf"fig(?:ure|s)?\.?\s*{re.escape(number.group(1))}(?![\d-])", re.IGNORECASE)
+        for _b, text in blocks:
+            for sentence in _SENTENCE_END.split(text):
+                if cites.search(sentence) and not caption.lower().startswith(sentence.lower()[:20]) \
+                        and sentence not in parts:
+                    parts.append(sentence)
+    return " ".join(parts)[:max_chars].strip()
 
 
 def describe(crop_image, kind, caption, opts={}):
@@ -442,10 +591,11 @@ def page_figures(item, page, image, opts={}):
         curated = max(informative, key=lambda i: (found[i]["bbox"][2] - found[i]["bbox"][0])
                       * (found[i]["bbox"][3] - found[i]["bbox"][1]))
     write_opts = {**items.dest_opts(item), "replace": True}
+    blocks = page_text_blocks(page) if informative else []
     figs = []
     for n, f in enumerate(found, 1):
         rec = dict(f, n=n, alt="", long_description=None, flags=[], crop="")
-        cropped = crop(image, f["bbox"])
+        cropped = source_crop(page, image, f["bbox"])
         crop_name = f"figure-{n}.jpg"
         derivative.write(
             type=item.dest_type, collection=item.collection,
@@ -461,7 +611,9 @@ def page_figures(item, page, image, opts={}):
                 total = page["count"] or 1
                 caption = "" if opts.get("comic") else f["caption"]
                 alt, long_desc, flags = describe(cropped, f["kind"], caption,
-                                                 {**opts, "page": (page_no, total)})
+                                                 {**opts, "page": (page_no, total),
+                                                  "label": f.get("label", ""),
+                                                  "nearby": nearby_text(blocks, f)})
                 rec.update(alt=alt, long_description=long_desc, flags=flags)
         figs.append(rec)
     derivative.write(

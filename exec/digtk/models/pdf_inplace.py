@@ -33,6 +33,7 @@ Ported from the digitization toolkit's inplace.py.
 Known limits: Type 3 / no-Unicode text has no words (tagged as artifact);
 non-embedded fonts fail PDF/UA until embed_fonts() rewrites the file.
 """
+import math
 import os
 import shutil
 import subprocess
@@ -115,8 +116,9 @@ class _Unit:
     mcid: int = -1
     role: str = ""   # "P" | "Figure" | "" (artifact)
     ctm: Optional[tuple] = None  # images: CTM at the Do
-    redraw_of: Optional["_Unit"] = None  # clipped copy of a page image
+    redraw_of: Optional["_Unit"] = None  # a figure's own copy of part of a page image
     owner: object = None  # its _Figure, or "page"
+    crop: Optional[tuple] = None  # redraws: (XObject name, [w, 0, 0, h, x, y] in image space)
 
 
 @dataclass
@@ -528,11 +530,24 @@ def _rewrite(st):
         out.append((operands, op))
         if i in closes:
             out.append(([], Operator("EMC")))
-        for rd in redraws.get(i, []):  # same pixels, clipped
-            # Emitted right after the scan's Do, so the scan's CTM is still in
-            # effect: undo it to clip in page space, then redo it for the Do.
-            # The scan covers most of the page, so its CTM is invertible. Decimal
-            # because pikepdf writes floats to ~6 places, too coarse for 1/3686.
+        for rd in redraws.get(i, []):
+            # Emitted right after the image's Do, so the image's CTM is still in effect.
+            if rd.crop is not None:
+                # the figure's own pixels, placed where they sit in the image:
+                # a viewer then outlines and hit-tests this figure alone
+                name, place = rd.crop
+                out += [
+                    ([Name.Figure, Dictionary(MCID=rd.mcid)], Operator("BDC")),
+                    ([], Operator("q")),
+                    ([Decimal(f"{v:.12g}") for v in place], Operator("cm")),
+                    ([name], Operator("Do")),
+                    ([], Operator("Q")), ([], Operator("EMC")),
+                ]
+                continue
+            # No crop could be made: the whole image again, clipped to the figure.
+            # Undo the CTM to clip in page space, then redo it for the Do. A drawn
+            # image has area, so its CTM is invertible. Decimal because pikepdf
+            # writes floats to ~6 places, too coarse for 1/3686.
             x0, y0, x1, y1 = rd.bbox
             out += [
                 ([Name.Figure, Dictionary(MCID=rd.mcid)], Operator("BDC")),
@@ -647,8 +662,15 @@ def _assign_roles(units, page_area, opts):
             continue  # graphics-only form: artifact
         area = (u.bbox[2] - u.bbox[0]) * (u.bbox[3] - u.bbox[1]) if u.bbox else 0.0
         whole = u.kind == "image" and area >= _WHOLE_PAGE * page_area
+        # figures drawn by this one image: a sheet of several illustrations
+        # placed as a single picture, or a figure boxed smaller than its image
+        inside = [fg for fg in figs if _center_in(fg.bbox, u.bbox)] \
+            if u.kind == "image" and u.bbox and not whole else []
+        if len(inside) >= 2 and _redrawable(u):
+            continue  # stays an artifact; _add_redraws() gives each figure its part
         owner = None if whole else next(
-            (fg for fg in figs if u.bbox and _center_in(u.bbox, fg.bbox)), None)
+            (fg for fg in figs if u.bbox and _center_in(u.bbox, fg.bbox)),
+            inside[0] if len(inside) == 1 else None)
         if owner is not None:
             u.role, u.owner = "Figure", owner
         elif whole and not figs and page_alt and not has_page_figure:
@@ -659,29 +681,131 @@ def _assign_roles(units, page_area, opts):
     return untagged
 
 
-def _add_redraws(walker, units, figs, page_area):
-    """Give figures drawn only by the page scan a clipped redraw of it as content.
+def _redrawable(u):
+    """Whether a unit is a page-level image a figure can take a clipped copy of.
 
-    For a scan wrapped in a PDF, the figure has no graphics of its own.
+    :param _Unit u: The unit.
+    :rtype: bool
+    """
+    return u.kind == "image" and bool(u.ctm) and u.stm is None and bool(u.bbox)
+
+
+def _add_redraws(walker, units, figs, page_area):
+    """Give figures that own no image a redraw of their part of the image they sit in.
+
+    Two cases: a scan wrapped in a PDF, where no figure has graphics of its
+    own, and one image holding several figures (a sheet of small
+    illustrations), which _assign_roles() leaves as an artifact.
 
     :param _Walker walker: The page's walker; its page stream gains units.
     :param list[_Unit] units: The page's units.
     :param list[pdf_tag._Figure] figs: The page's figures.
     :param float page_area: Page area in square points.
     """
-    scan = next((u for u in units if u.kind == "image" and u.ctm and u.stm is None and u.bbox
-                 and (u.bbox[2] - u.bbox[0]) * (u.bbox[3] - u.bbox[1]) >= _WHOLE_PAGE * page_area), None)
-    if scan is None or not figs:
+    if not figs:
         return
+    images = [u for u in units if _redrawable(u)]
+    scan = next((u for u in images
+                 if (u.bbox[2] - u.bbox[0]) * (u.bbox[3] - u.bbox[1]) >= _WHOLE_PAGE * page_area), None)
     st0 = walker.streams[0]
-    at = st0.units.index(scan) + 1
+    added = {}  # id(source image) -> redraws inserted after it so far
     for fg in figs:
-        if any(u.owner is fg for u in units):
+        if scan is not None:
+            if any(u.owner is fg for u in units):
+                continue
+            src = scan
+        else:
+            if any(u.owner is fg and u.kind == "image" for u in units):
+                continue
+            src = next((u for u in images if u.owner is None and _center_in(fg.bbox, u.bbox)), None)
+            if src is None:
+                continue
+        n = added.get(id(src), 0)
+        rd = _Unit("redraw", None, src.start, src.end, bbox=list(fg.bbox),
+                   role="Figure", redraw_of=src, owner=fg)
+        st0.units.insert(st0.units.index(src) + 1 + n, rd)
+        added[id(src)] = n + 1
+
+
+def _image_samples(xo):
+    """Decode an image XObject to raw samples a cropped copy can be built from.
+
+    :param pikepdf.Stream xo: The image.
+    :returns: (PIL image, new-image dictionary entries), or None for an image
+        this can't copy faithfully (soft mask, CMYK, an odd bit depth).
+    :rtype: tuple|None
+    """
+    if "/SMask" in xo or "/Mask" in xo:
+        return None
+    pil = pikepdf.PdfImage(xo).as_pil_image()
+    if bool(xo.get("/ImageMask")) or pil.mode == "1":
+        entries = {"BitsPerComponent": 1}
+        if bool(xo.get("/ImageMask")):
+            entries["ImageMask"] = True
+            if "/Decode" in xo:
+                entries["Decode"] = xo.Decode
+        else:
+            entries["ColorSpace"] = Name.DeviceGray
+        return pil.convert("1"), entries
+    cs = xo.get("/ColorSpace")
+    indexed = isinstance(cs, pikepdf.Array) and len(cs) > 1 and cs[0] == Name.Indexed
+    if pil.mode == "P":
+        pil = pil.convert("RGB")
+    if pil.mode not in ("L", "RGB"):
+        return None
+    device = Name.DeviceGray if pil.mode == "L" else Name.DeviceRGB
+    # keep a calibrated colour space when the samples are still in it
+    keep = cs is not None and not indexed and int(xo.get("/BitsPerComponent", 8)) == 8 \
+        and cs not in (Name.DeviceGray, Name.DeviceRGB) \
+        and isinstance(cs, pikepdf.Array) and cs[0] == Name.ICCBased \
+        and int(cs[1].get("/N", 0)) == len(pil.getbands())
+    return pil, {"BitsPerComponent": 8, "ColorSpace": cs if keep else device}
+
+
+def _add_crops(pdf, page, st0):
+    """Give each redraw its own image: the figure's pixels cut from the source image.
+
+    A redraw that draws the whole source image through a clip looks right, but
+    a viewer takes the figure's extent from the image, not the clip: every
+    figure cut from one sheet then highlights, and answers a hover, as the
+    whole sheet. With its own cropped image each figure is its own region.
+    A source that can't be decoded keeps the clipped redraw.
+
+    :param pikepdf.Pdf pdf: The document, to add the images to.
+    :param pikepdf.Page page: The page; its XObject resources gain the crops.
+    :param _Stream st0: The page's content stream.
+    """
+    decoded = {}  # source op index -> _image_samples() result
+    for rd in [u for u in st0.units if u.redraw_of is not None]:
+        src = rd.redraw_of
+        try:
+            xobjects = page.obj.Resources.XObject
+            if src.start not in decoded:
+                decoded[src.start] = _image_samples(xobjects[st0.ops[src.start][0][0]])
+            if decoded[src.start] is None:
+                continue
+            pil, entries = decoded[src.start]
+            w, h = pil.size
+            # figure box (page space) -> the image's unit square -> pixels
+            a, b, c, d, e, f = _invert(src.ctm)
+            x0, y0, x1, y1 = rd.bbox
+            us = [a * x + c * y + e for x in (x0, x1) for y in (y0, y1)]
+            vs = [b * x + d * y + f for x in (x0, x1) for y in (y0, y1)]
+            px0, px1 = max(0, math.floor(min(us) * w)), min(w, math.ceil(max(us) * w))
+            py0, py1 = max(0, math.floor((1 - max(vs)) * h)), min(h, math.ceil((1 - min(vs)) * h))
+            if px1 - px0 < 1 or py1 - py0 < 1:
+                continue
+            part = pil.crop((px0, py0, px1, py1))
+            image = pikepdf.Stream(pdf, part.tobytes(), Type=Name.XObject, Subtype=Name.Image,
+                                   Width=px1 - px0, Height=py1 - py0, **entries)
+            n = 0
+            while f"/FigCrop{n}" in xobjects:
+                n += 1
+            xobjects[f"/FigCrop{n}"] = image
+            rd.crop = (Name(f"/FigCrop{n}"),
+                       [(px1 - px0) / w, 0, 0, (py1 - py0) / h, px0 / w, 1 - py1 / h])
+        except Exception:  # noqa: BLE001 — any image this can't cut keeps its clipped redraw
             continue
-        rd = _Unit("redraw", None, scan.start, scan.end, bbox=list(fg.bbox),
-                   role="Figure", redraw_of=scan, owner=fg)
-        st0.units.insert(at, rd)
-        at += 1
 
 
 def tag_pdf_inplace(src_path, dest_path, title, opts={}):
@@ -753,6 +877,7 @@ def tag_pdf_inplace(src_path, dest_path, title, opts={}):
         page_area = max(1.0, (box[2] - box[0]) * (box[3] - box[1]))
         stats["untagged_images"] += _assign_roles(units, page_area, {"page_alt": page_alt, "figures": page_figs})
         _add_redraws(walker, units, page_figs, page_area)
+        _add_crops(pdf, page, walker.streams[0])
         units = [u for st in walker.streams for u in st.units]
 
         # MCIDs per stream, in operator order
