@@ -802,8 +802,10 @@ OcrEnhanceOption = Annotated[Literal["auto", "gray"] | None, typer.Option(
 
 TagModeOption = Annotated[Literal["auto", "inplace", "rebuild"], typer.Option(
     "--mode",
-    help="auto: tag in place when any page has real text, else rebuild. inplace: keep "
-         "every page as produced (fonts, vector art) and OCR only pages without text. "
+    help="auto: tag in place when any page has real text, else rebuild; a PDF that is "
+         "already tagged keeps its tags when they are sound. inplace: keep "
+         "every page as produced (fonts, vector art), OCR only pages without text, and "
+         "replace any existing tags. "
          "rebuild: render pages to images and rebuild them with an OCR text layer.",
 )]
 

@@ -1,0 +1,19 @@
+[
+ {
+  "bbox": [
+   0.1513,
+   0.3563,
+   0.5042,
+   0.5582
+  ],
+  "kind": "chart",
+  "caption": "Figure 1 Fuel used per hour of work",
+  "label": "",
+  "decorative": false,
+  "n": 1,
+  "alt": "Bar chart of fuel used per hour, rising across three workloads.",
+  "long_description": "Three bars rise from light to heavy work; the heaviest uses about two and a half times the fuel of the lightest.",
+  "flags": [],
+  "crop": ""
+ }
+]

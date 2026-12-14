@@ -1,0 +1,36 @@
+[
+ {
+  "bbox": [
+   0.2269,
+   0.3563,
+   0.4454,
+   0.5463
+  ],
+  "kind": "drawing",
+  "caption": "",
+  "label": "start the engine",
+  "decorative": false,
+  "n": 1,
+  "alt": "Hand signal for start the engine: arm circling at belt level.",
+  "long_description": null,
+  "flags": [],
+  "crop": ""
+ },
+ {
+  "bbox": [
+   0.563,
+   0.3563,
+   0.7815,
+   0.5463
+  ],
+  "kind": "drawing",
+  "caption": "",
+  "label": "stop the engine",
+  "decorative": false,
+  "n": 2,
+  "alt": "Hand signal for stop the engine: arm drawn across the neck.",
+  "long_description": null,
+  "flags": [],
+  "crop": ""
+ }
+]

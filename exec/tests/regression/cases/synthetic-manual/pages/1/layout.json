@@ -1,0 +1,23 @@
+{
+ "version": 2,
+ "columns": 2,
+ "blocks": [
+  {
+   "type": "heading",
+   "level": 1,
+   "text": "Field Tractor Operator Guide"
+  },
+  {
+   "type": "text",
+   "text": "Read this guide before the first start. Keep hands away from the drive shaft. Check the oil with the engine cold. Never refuel while the engine is hot."
+  },
+  {
+   "type": "text",
+   "text": "Signal clearly when sound cannot carry. Stand where the driver has a clear view. Hold each signal until it is answered. Stop work if the signaler is out of sight."
+  },
+  {
+   "type": "text",
+   "text": "Hand signals for noisy conditions: start the engine, then stop the engine."
+  }
+ ]
+}

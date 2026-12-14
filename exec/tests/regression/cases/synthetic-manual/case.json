@@ -1,0 +1,45 @@
+{
+  "title": "Field Tractor Operator Guide",
+  "opts": {},
+  "order": [
+    [
+      "Field Tractor Operator Guide",
+      "Read this guide before the first start.",
+      "Never refuel while the engine is hot.",
+      "Signal clearly when sound cannot carry.",
+      "Stop work if the signaler is out of sight.",
+      "Hand signals for noisy conditions: start the engine, then stop the engine."
+    ],
+    [
+      "Lubricants",
+      "Use the grade the engine maker lists for the work the tractor does.",
+      "Grade",
+      "Service",
+      "SA",
+      "Utility engines",
+      "CD",
+      "Record every oil change in the service log at the back of this guide."
+    ]
+  ],
+  "expected": {
+    "pages": 2,
+    "figures": 3,
+    "figures_with_alt": 3,
+    "tables": 1,
+    "table_rows": 4,
+    "table_headers": 2,
+    "headings": 2,
+    "lists": 0,
+    "list_items": 0,
+    "paragraphs": 5,
+    "captions": 1,
+    "bookmarks": 2,
+    "untagged_images": 0,
+    "unmatched_spans": 0,
+    "words": 124,
+    "structure": "8fbf4ffa503c",
+    "reading_order": "a6153b2fa11c",
+    "compliant": true,
+    "failed_rules": 0
+  }
+}

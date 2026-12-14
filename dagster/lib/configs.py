@@ -245,7 +245,7 @@ class ToolStepsConfig(Config):
     correct: bool = Field(False, description="tag-pdf: fix text-layer spelling from the vision transcript.")
     skip_existing: bool = Field(False, description="Skip pages and documents whose outputs already exist.")
     ocr_text_pages: bool = Field(False, description="ocr: also OCR PDF pages that already have text.")
-    mode: TAG_MODE = Field("auto", description="tag-pdf: auto (in place if any page has text), inplace, rebuild.")
+    mode: TAG_MODE = Field("auto", description="tag-pdf: auto (in place if any page has text; sound existing tags are kept), inplace (always new tags), rebuild.")
     embed_fonts: bool = Field(False, description="tag-pdf: embed missing fonts with Ghostscript when tagging in place.")
     figures: bool = Field(False, description="Detect and describe in-page figures, and tag them in tag-pdf/pdf-build.")
     geometry: GEOMETRY = Field("tesseract", description="tag-pdf/pdf-build text layer: tesseract, or qwen for handwriting.")

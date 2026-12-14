@@ -157,6 +157,17 @@ def test_source_crop_without_a_source_uses_the_page_image(page_image):
     assert (cropped.width, cropped.height) == (500, 400)
 
 
+def test_source_crop_with_no_page_image_renders_from_the_pdf(manual_pdf, tmp_path):
+    page, _image = _pdf_page(manual_pdf, tmp_path)
+    sharp = pymupdf.Pixmap(figures.source_crop(page, None, [0.1, 0.1, 0.3, 0.2]).data)
+    assert sharp.width == pytest.approx(992, abs=4)
+
+
+def test_source_crop_with_no_page_image_and_no_pdf_raises():
+    with pytest.raises(ValueError, match="no source to crop"):
+        figures.source_crop(PAGE, None, [0.1, 0.1, 0.3, 0.2])
+
+
 def test_nearby_text_is_the_labeled_paragraph_nearest_the_figure(manual_pdf, tmp_path):
     page, _image = _pdf_page(manual_pdf, tmp_path)
     blocks = figures.page_text_blocks(page)
@@ -428,3 +439,14 @@ def test_image_pages_use_the_file_dir():
     image_page = dict(PAGE, kind="image", filename="photo.tif", page_no=None)
     assert figures.page_dir(image_page) == ("accessibility", "photo.tif")
     assert figures.page_dir(PAGE) == ("accessibility", "report.pdf", "2")
+
+
+def test_describe_prompt_carries_the_guide_for_the_figure_kind():
+    chart = figures._describe_prompt("chart", "", {})
+    assert "UC Davis Library alt text writing guide" in chart
+    assert "key finding or trend" in chart and "Photograph:" not in chart
+    photo = figures._describe_prompt("photo", "", {})
+    assert "Photograph:" in photo and "Object or artifact:" in photo
+    assert "key finding or trend" not in photo
+    # an ornament gets the principles only
+    assert figures._describe_prompt("ornament", "", {}).count("\n- ") == len(figures.alt_utils.GUIDE_PRINCIPLES)
