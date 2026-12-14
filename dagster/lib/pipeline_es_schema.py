@@ -10,7 +10,7 @@ Each op runs `digtk showcase es` through lib.utils.exec(), which talks to
 Elasticsearch directly. Settings and mappings come from the website's index
 configs in cask:/gold/<project>/elasticsearch/<version>/, which its init writes.
 
-While es_migrate_2_create_write_index or es_migrate_4_update_write_index runs, or
+While es_migrate_2_create_write_index or es_revert_write_index runs, or
 after the former failed with the write aliases moved, es_writes_paused() makes the sensors that write ES skip
 (item_queue, gold_dcs_collection_rollup_trigger, bronze_collection_cask_audit).
 Their work waits in the job queue and the CaskFS audit log until it clears.
@@ -21,15 +21,15 @@ import dagster as dg
 from dagster import OpExecutionContext, job, op
 
 from lib.configs import (
-    EsDeleteIndexesConfig, EsSchemaCreateWriteIndexConfig, EsSchemaCheckMigratedConfig, EsSchemaUpdateWriteIndexConfig,
+    EsDeleteIndexesConfig, EsSchemaCreateWriteIndexConfig, EsSchemaCheckMigratedConfig, EsRevertWriteIndexConfig,
 )
 from lib.utils import IN_FLIGHT_STATUSES, default_run_config, exec
 
 CREATE_WRITE_INDEX_JOB = "es_migrate_2_create_write_index"
-UPDATE_WRITE_INDEX_JOB = "es_migrate_4_update_write_index"
+REVERT_WRITE_INDEX_JOB = "es_revert_write_index"
 
 # Jobs that move write aliases; ES writes pause while they run.
-WRITE_ALIAS_JOBS = [CREATE_WRITE_INDEX_JOB, UPDATE_WRITE_INDEX_JOB]
+WRITE_ALIAS_JOBS = [CREATE_WRITE_INDEX_JOB, REVERT_WRITE_INDEX_JOB]
 
 # argonath/kind tags of runs that write the showcase ES indexes.
 ES_WRITER_KINDS = [
@@ -43,7 +43,7 @@ _ENDED_BADLY = [dg.DagsterRunStatus.FAILURE, dg.DagsterRunStatus.CANCELED]
 def es_writes_paused(instance, opts={}):
     """Why sensors that write ES should skip this tick, or None.
 
-    Paused while an es_migrate_2_create_write_index or es_migrate_4_update_write_index
+    Paused while an es_migrate_2_create_write_index or es_revert_write_index
     run is queued or running, and after the latest create run failed or was
     canceled once it had moved any write alias to its version. Re-executing it,
     or pointing write back, clears the pause.
@@ -72,7 +72,7 @@ def es_writes_paused(instance, opts={}):
     return (
         f"ES writes paused: {CREATE_WRITE_INDEX_JOB} run {latest[0].run_id[:8]} ended "
         f"{latest[0].status.value.lower()} after moving {', '.join(moved)} to {version}; "
-        f"re-execute it from failure, or point write back with {UPDATE_WRITE_INDEX_JOB}"
+        f"re-execute it from failure, or point write back with {REVERT_WRITE_INDEX_JOB}"
     )
 
 
@@ -261,18 +261,18 @@ def es_migrate_2_create_write_index():
     Note: runs triggered from sensors are paused until this finishes, but ensure that manual imports aren't run during this job.
     Important: deploy the showcase app with the new schema and models/version.txt first; its init script copies the index configs to cask.
     Major versions mean the ETL builds new fields in elasticsearch, so run gold_dcs_reindex_collection for all partitions afterwards
-    and check es_migrate_3_check_migrated_docs to ensure all documents are properly migrated, or the showcase client won't start on the new version.
+    and check es_migrate_3_check_migrated_docs to ensure all documents are properly migrated before pointing the showcase client's ES_SCHEMA_VERSION at it.
     """
     es_migrate_2_compare(es_migrate_2_copy(es_migrate_2_set_write_aliases(es_migrate_2_create_indexes())))
 
 
 @op
-def es_migrate_4_revert_write_aliases(context: OpExecutionContext, config: EsSchemaUpdateWriteIndexConfig):
+def es_revert_write_aliases(context: OpExecutionContext, config: EsRevertWriteIndexConfig):
     """Wait for in-flight ES writer runs, then switch every <model>-write to
     the given version in one atomic call.
 
     :param context: Dagster op execution context.
-    :param config: EsSchemaUpdateWriteIndexConfig.
+    :param config: EsRevertWriteIndexConfig.
     :raises ValueError: If no schema_version was given.
     """
     if not config.schema_version:
@@ -283,22 +283,22 @@ def es_migrate_4_revert_write_aliases(context: OpExecutionContext, config: EsSch
     for a in result["aliases"]:
         context.log.info(f"{a['alias']} -> {a['index']} (was {', '.join(a['previous']) or 'unset'})")
     context.log.info(
-        "The showcase client won't start while its ES_SCHEMA_VERSION is newer than this version. "
+        "Set the showcase client's ES_SCHEMA_VERSION back to this version if it was changed, or new writes won't be read. "
         "Reindex anything ingested since the last write alias change. "
-        "Delete the unaliased indexes with es_migrate_5_delete_indexes, or use force to recreate them."
+        "Delete the unaliased indexes with es_delete_indexes, or use force to recreate them."
     )
 
 
 @job(
     tags={"argonath/kind": "es-schema"},
-    config=default_run_config({"es_migrate_4_revert_write_aliases": EsSchemaUpdateWriteIndexConfig}),
+    config=default_run_config({"es_revert_write_aliases": EsRevertWriteIndexConfig}),
 )
-def es_migrate_4_update_write_index():
+def es_revert_write_index():
     """Point every showcase model's write alias at a schema version, so digtk starts writing to it. This reverts a previous write alias change from the es_migrate_2_create_write_index job.
     Note: if collections/items have been ingested between these runs, they will need to be reindexed.
-    The showcase client won't start while its ES_SCHEMA_VERSION is newer than the write alias.
+    Set the showcase client's ES_SCHEMA_VERSION back too if it is newer than the write alias, or new writes won't be read.
     """
-    es_migrate_4_revert_write_aliases()
+    es_revert_write_aliases()
 
 
 @op
@@ -356,7 +356,7 @@ def es_migrate_3_check_migrated_docs():
 
 
 @op
-def es_migrate_5_delete_index_set(context: OpExecutionContext, config: EsDeleteIndexesConfig):
+def es_delete_index_set(context: OpExecutionContext, config: EsDeleteIndexesConfig):
     """Delete every model's index for a schema version. digtk refuses
     anything the write alias still points at.
 
@@ -374,11 +374,11 @@ def es_migrate_5_delete_index_set(context: OpExecutionContext, config: EsDeleteI
 
 @job(
     tags={"argonath/kind": "es-schema"},
-    config=default_run_config({"es_migrate_5_delete_index_set": EsDeleteIndexesConfig}),
+    config=default_run_config({"es_delete_index_set": EsDeleteIndexesConfig}),
 )
-def es_migrate_5_delete_indexes():
+def es_delete_indexes():
     """Delete an old schema version's showcase indexes. Only run this once the showcase client's ES_SCHEMA_VERSION
     has moved to a newer version and been deployed: the site reads its index directly, so nothing stops deleting it.
     If trying to delete a schema version that the write aliases still point to, the command will fail.
     """
-    es_migrate_5_delete_index_set()
+    es_delete_index_set()

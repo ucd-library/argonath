@@ -401,8 +401,8 @@ class EsSchemaCreateWriteIndexConfig(Config):
     )
 
 
-class EsSchemaUpdateWriteIndexConfig(Config):
-    """Config for lib.pipeline_es_schema.es_migrate_4_update_write_index.
+class EsRevertWriteIndexConfig(Config):
+    """Config for lib.pipeline_es_schema.es_revert_write_index.
 
     `schema_version` defaults to "" only so default_run_config() can build launchpad defaults.
 
@@ -428,7 +428,7 @@ class EsSchemaCheckMigratedConfig(Config):
 
 
 class EsDeleteIndexesConfig(Config):
-    """Config for lib.pipeline_es_schema.es_migrate_5_delete_indexes.
+    """Config for lib.pipeline_es_schema.es_delete_indexes.
 
     `schema_version` is required; it defaults to "" only so default_run_config() can build launchpad defaults.
     Legacy pre-versioning indexes are deleted with `digtk showcase es delete-indexes --index`.

@@ -42,7 +42,7 @@ CASK_API_PREFIX = "/cask/api/fs/"
 # with a major bump of dc-showcase's models/version.txt. Every written document
 # carries the major of the index it went to as "schemaMajor"; _reindex copies
 # keep their old stamp, so the website can tell copied docs from rebuilt ones.
-MAX_SCHEMA_MAJOR = 1
+MAX_SCHEMA_MAJOR = 2
 
 _VERSIONED_INDEX = re.compile(r"-(\d+)\.(\d+)\.(\d+)$")
 
@@ -560,6 +560,9 @@ def stamp(document, alias):
     major = schema_major(alias)
     if major is not None:
         document["schemaMajor"] = major
+    # TEMP: major 2 migration test field
+    if major is not None and major >= 2:
+        document["etlMigrationTest"] = f"etl-major-{major}"
     return document
 
 
