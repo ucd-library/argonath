@@ -71,6 +71,15 @@ def test_stage_pages_files_opt_limits_staging_to_those_filenames(tmp_path, fake_
     assert fake_staging["rasterize_page"] == []
 
 
+def test_stage_pages_pages_opt_only_lists_and_rasterizes_those_pdf_pages(tmp_path, fake_staging):
+    pages = prep.stage_pages(MIXED_ITEM, str(tmp_path), opts={"pages": {1, 3}})
+
+    assert [(p["kind"], p["page_no"]) for p in pages] == [("image", None), ("pdf", 1), ("pdf", 3)]
+    assert [p["count"] for p in pages if p["kind"] == "pdf"] == [3, 3]  # still the whole PDF's count
+    assert [p["page_tag"] for p in pages if p["kind"] == "pdf"] == ["page-000", "page-002"]
+    assert [c["page_index"] for c in fake_staging["rasterize_page"]] == [0, 2]
+
+
 def test_stage_pages_skips_non_image_non_pdf_binaries(tmp_path, fake_staging):
     prep.stage_pages(MIXED_ITEM, str(tmp_path))
 

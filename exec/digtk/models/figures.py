@@ -567,7 +567,9 @@ def page_figures(item, page, image, opts={}):
 
     :param ItemLocation item: Resolved item location.
     :param dict page: A prep.stage_pages() entry.
-    :param str image: Local page image to detect on and crop from.
+    :param str|callable image: Local page image to detect on and crop from, or
+        a callable returning it — only called when the page isn't reviewed or
+        cached, so callers needn't render the image for cached pages.
     :param dict opts: 'review' ({page: records} from read_review()),
         'page_alt' (str — reuse for the largest figure instead of generating),
         'comic' (bool — a page with no informative figure, or an unusable
@@ -587,6 +589,8 @@ def page_figures(item, page, image, opts={}):
     except FileNotFoundError:
         pass
 
+    if callable(image):
+        image = image()
     found = detect(image, opts)
     if opts.get("comic") and not any(not f["decorative"] for f in (found or [])):
         found = [{"bbox": list(WHOLE_PAGE), "kind": "drawing", "caption": "", "decorative": False}]

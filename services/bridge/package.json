@@ -1,0 +1,25 @@
+{
+  "name": "bridge",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Argonath PDF remediation service: stages PDFs as a workspace folder, runs workspace_process (tag-pdf, alt text) and serves the results over REST and MCP",
+  "main": "index.js",
+  "bin": {
+    "remediation-cleanup": "./bin/cleanup.js"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js",
+    "cleanup": "node bin/cleanup.js",
+    "e2e": "node bin/e2e.js",
+    "test": "node --test --test-concurrency=1 test/*.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "commander": "^12.0.0",
+    "express": "^4.19.2",
+    "jose": "^5.9.6",
+    "multer": "^2.0.2",
+    "zod": "^4.6.7"
+  }
+}

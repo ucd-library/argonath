@@ -9,8 +9,11 @@ Subcommands:
   add      — stage a local folder into a workspace folder
   ls       — list workspace folders
   items    — list the item directories under a workspace path
-  run      — run one or more tool steps over a folder, workspace path, or ARK
-  pull     — download a CaskFS directory (e.g. review sheets) to local disk
+  run       — run one or more tool steps over a folder, workspace path, or ARK
+  pull      — download a CaskFS directory (e.g. review sheets) to local disk
+
+Remediating one CaskFS PDF into another is `digtk remediate-pdf` (see
+digtk.commands.remediate_pdf).
 """
 import subprocess
 from typing import Annotated
@@ -101,6 +104,49 @@ def items_cmd(
         utils.error(str(e))
 
 
+def split_steps(steps):
+    """
+    :param str steps: Comma-separated step names.
+    :returns: The names, stripped, empty ones dropped.
+    :rtype: list[str]
+    """
+    return [s.strip() for s in steps.split(",") if s.strip()]
+
+
+def step_opts_from(o):
+    """workspace.run()'s step_opts from the tool options `workspace run` and
+    `remediate-pdf run|init` share.
+
+    :param dict o: The command's arguments (its locals()).
+    :returns: {step: opts}.
+    :rtype: dict
+    """
+    tag_opts = {
+        "lang": o["doc_lang"], "tables": o["tables"], "strict": o["strict"], "lookahead": o["lookahead"],
+        "paragraphs": o["paragraphs"], "reuse_ocr": o["reuse_ocr"], "correct": o["correct"],
+        "min_conf": o["min_conf"], "validate": o["validate"], "enhance": o["ocr_enhance"],
+        "skip_existing": o["skip_existing"], "figures": o["figures"], "geometry": o["geometry"],
+    }
+    return {
+        "split-detect": {"max_px": o["max_px"]},
+        "ocr": {
+            "lang": o["lang"], "psm": o["psm"], "oem": o["oem"], "vision": o["vision"],
+            "enhance": o["ocr_enhance"], "skip_existing": o["skip_existing"],
+            "ocr_text_pages": o["ocr_text_pages"],
+        },
+        "alt-text": {
+            "collection_context": o["collection_context"],
+            "want_description": o["want_description"],
+            "want_long": o["want_long"],
+            "max_alt_chars": o["max_alt_chars"],
+            "skip_existing": o["skip_existing"],
+        },
+        "figures": {"collection_context": o["collection_context"], "max_alt_chars": o["max_alt_chars"]},
+        "pdf-build": tag_opts,
+        "tag-pdf": {**tag_opts, "mode": o["mode"], "embed_fonts": o["embed_fonts"]},
+    }
+
+
 @app.command()
 def run(
     target: TargetArgument,
@@ -152,32 +198,10 @@ def run(
     cask:/workspace/... path, or an ARK. A step that doesn't apply to an
     item (e.g. tag-pdf on a folder of images) is skipped for that item.
     """
-    tag_opts = {
-        "lang": doc_lang, "tables": tables, "strict": strict, "lookahead": lookahead,
-        "paragraphs": paragraphs, "reuse_ocr": reuse_ocr, "correct": correct,
-        "min_conf": min_conf, "validate": validate, "enhance": ocr_enhance,
-        "skip_existing": skip_existing, "figures": figures, "geometry": geometry,
-    }
     try:
         utils.result(workspace.run(target, opts={
-            "steps": [s.strip() for s in steps.split(",") if s.strip()],
-            "step_opts": {
-                "split-detect": {"max_px": max_px},
-                "ocr": {
-                    "lang": lang, "psm": psm, "oem": oem, "vision": vision, "enhance": ocr_enhance,
-                    "skip_existing": skip_existing, "ocr_text_pages": ocr_text_pages,
-                },
-                "alt-text": {
-                    "collection_context": collection_context,
-                    "want_description": want_description,
-                    "want_long": want_long,
-                    "max_alt_chars": max_alt_chars,
-                    "skip_existing": skip_existing,
-                },
-                "figures": {"collection_context": collection_context, "max_alt_chars": max_alt_chars},
-                "pdf-build": tag_opts,
-                "tag-pdf": {**tag_opts, "mode": mode, "embed_fonts": embed_fonts},
-            },
+            "steps": split_steps(steps),
+            "step_opts": step_opts_from(locals()),
             "files": file or [],
             "folder": folder, "username": user,
             "reporting_job_id": reporting_job_id, "reporting_collection": reporting_collection,

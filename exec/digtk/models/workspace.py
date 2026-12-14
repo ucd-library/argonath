@@ -15,8 +15,13 @@ nested box/folder layout is one item per folder that holds files.
 This module owns the parts of that workflow that aren't plain resolution:
 staging a local folder in (stage(), via digtk.models.collection.add()'s
 `cask cp`), turning any accepted target into its items (resolve_targets()),
-running a chosen set of tool steps over them (run()), and pulling outputs back to
-local disk for review (pull()).
+running a chosen set of tool steps over them (run()), and pulling outputs back
+to local disk for review (pull()). Remediating one PDF from anywhere in CaskFS
+through a throwaway scratch folder lives in digtk.models.remediation.
+
+Usernames starting with "_" are reserved for system scratch space (see
+SCRATCH_USER): list_folders() skips them, so scratch folders never become
+Dagster workspace partitions.
 """
 import os
 
@@ -28,9 +33,15 @@ from digtk.models import prep
 # One large page per listing — see digtk.lib.items._WORKSPACE_LS_OPTS.
 _LS_OPTS = {"limit": 10000}
 
+# Workspace "user" holding digtk.models.remediation's throwaway scratch folders. The
+# leading "_" keeps it out of list_folders() (and so out of Dagster's partitions).
+SCRATCH_USER = "_scratch"
+
 # Every step `run()` can execute, in the order they always run: split before
 # OCR (so a human-reviewed split is available before anything else looks at the
 # pages), alt text before PDF tagging (tag_pdf reads alt-text.json back if present).
+# tag-pdf-pages is tag-pdf's cached per-page work (see
+# accessibility.prepare_tag_pdf_pages()), for page ranges run separately first.
 # Each entry: (callable, formats the item needs at least one binary of).
 STEPS = {
     "split-detect": (split.detect, {"image"}),
@@ -40,9 +51,13 @@ STEPS = {
     "alt-text": (accessibility.generate_alt_text, {"image", "pdf"}),
     "figures": (accessibility.detect_figures, {"image", "pdf"}),
     "pdf-build": (accessibility.build_pdf, {"image"}),
+    "tag-pdf-pages": (accessibility.prepare_tag_pdf_pages, {"pdf"}),
     "tag-pdf": (accessibility.tag_pdf, {"pdf"}),
 }
 STEP_ORDER = list(STEPS)
+
+# Steps that take another step's options (step_opts key) rather than their own.
+STEP_OPTS_FROM = {"tag-pdf-pages": "tag-pdf"}
 
 # Steps that work across a whole item folder rather than file by file —
 # split-spreads keeps one gutters.json and one set of contact sheets per item,
@@ -165,7 +180,8 @@ def _overall_status(results):
 
 
 def list_folders(opts={}):
-    """List workspace folders (anything with a source/ directory).
+    """List workspace folders (anything with a source/ directory). Usernames
+    starting with "_" (system scratch, see SCRATCH_USER) are skipped.
 
     :param dict opts: 'username' (str) — only this user's folders.
     :returns: [{"username": str, "folder": str,
@@ -177,7 +193,8 @@ def list_folders(opts={}):
     if opts.get("username"):
         usernames = [opts["username"]]
     else:
-        usernames = [e.name for e in fs.ls(base, _LS_OPTS) if e.kind == "directory"]
+        usernames = [e.name for e in fs.ls(base, _LS_OPTS)
+                     if e.kind == "directory" and not e.name.startswith("_")]
 
     found = []
     for username in usernames:
@@ -248,9 +265,12 @@ def run(target, opts={}):
         'files' (list[str], optional — only process these source filenames of
         each item; folder-level steps (FOLDER_STEPS) are skipped, and output
         naming still follows the whole item, so a per-file run writes the same
-        paths a whole-item run would), 'reporting_job_id' /
-        'reporting_collection' (see digtk.lib.reporting.track() — each
-        item/step pair, or item#file/step with 'files', gets its own
+        paths a whole-item run would), 'pages' (set[int], optional — only these
+        PDF page numbers, see prep.stage_pages(); needs 'files', and only
+        per-page steps make sense with it — tag-pdf-pages, not tag-pdf),
+        'reporting_job_id' / 'reporting_collection' (see
+        digtk.lib.reporting.track() — each item/step pair, or item#file/step
+        with 'files', or item#file@p1-5/step with 'pages', gets its own
         reporting.command row), plus stage()'s opts for a local-folder target.
     :returns: {"status": "success"|"partial", "items": [{"item": str, "ark": str|None,
         "steps": {step: step result | {"skipped": reason} | {"status": "error",
@@ -267,12 +287,17 @@ def run(target, opts={}):
     ordered = [s for s in STEP_ORDER if s in steps]
     step_opts = opts.get("step_opts") or {}
     files = set(opts.get("files") or [])
+    pages = set(opts.get("pages") or [])
+    if pages and not files:
+        raise ValueError("pages needs files: page numbers only make sense within one file")
 
     results = []
     for item in resolve_targets(target, opts):
         label = items.item_id(item)
         if files:
             label = f"{label}#{','.join(sorted(files))}"
+        if pages:
+            label = f"{label}@p{format_pages(pages)}"
         formats = _formats(item, files)
         item_result = {"item": label, "ark": item.ark, "steps": {}}
         for step in ordered:
@@ -283,12 +308,13 @@ def run(target, opts={}):
             if not formats & needs:
                 item_result["steps"][step] = {"skipped": f"no {'/'.join(sorted(needs))} binaries"}
                 continue
-            this_opts = {**step_opts.get(step, {}), **({"files": files} if files else {})}
+            own_opts = step_opts.get(STEP_OPTS_FROM.get(step, step), {})
+            this_opts = {**own_opts, **({"files": files} if files else {}), **({"pages": pages} if pages else {})}
             utils.log(f"{label}: {step}")
             try:
                 with reporting.track(
                     opts.get("reporting_job_id"), stage=step, item_id=label,
-                    collection=opts.get("reporting_collection"), options=step_opts.get(step, {}),
+                    collection=opts.get("reporting_collection"), options=own_opts,
                 ):
                     item_result["steps"][step] = fn(item, this_opts)
             except Exception as e:  # noqa: BLE001 — one step failing shouldn't stop the item's other steps
@@ -302,6 +328,43 @@ def run(target, opts={}):
         raise RuntimeError(f"every step failed ({len(errors)}): {errors[0]['error']}")
     status = "partial" if errors else _overall_status(step_results)
     return {"status": status, "items": results}
+
+
+def format_pages(pages):
+    """Format page numbers compactly — the inverse of parse_pages().
+
+    :param iterable[int] pages: Page numbers.
+    :returns: e.g. '1-5,9'.
+    :rtype: str
+    """
+    ranges = []
+    for page in sorted(set(pages)):
+        if ranges and page == ranges[-1][1] + 1:
+            ranges[-1][1] = page
+        else:
+            ranges.append([page, page])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
+
+
+def parse_pages(spec):
+    """Parse a page selection like '3' or '1-5,9'.
+
+    :param str spec: Comma-separated 1-indexed page numbers and inclusive ranges.
+    :returns: Page numbers.
+    :rtype: set[int]
+    :raises ValueError: On anything else (empty, zero/negative, a reversed range).
+    """
+    pages = set()
+    for part in (spec or "").split(","):
+        part = part.strip()
+        first, dash, last = part.partition("-")
+        if not first.isdigit() or (dash and not last.isdigit()):
+            raise ValueError(f"bad page selection {spec!r} (use e.g. 3 or 1-5,9)")
+        first, last = int(first), int(last or first)
+        if first < 1 or last < first:
+            raise ValueError(f"bad page range {part!r} in {spec!r}")
+        pages.update(range(first, last + 1))
+    return pages
 
 
 def pull(path, local_dir, opts={}):

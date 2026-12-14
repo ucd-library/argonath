@@ -191,6 +191,7 @@ source binary:
 │   ├── [stem-]alt-text.json                   # alt-text, per image
 │   └── [pdf-filename]/
 │       ├── [page]/alt-text.json, layout.json  # alt-text / tag-pdf --tables, per page
+│       ├── [page]/text-layer.json             # tag-pdf's cached text layer, per page
 │       └── tagged.pdf                         # tag-pdf
 └── split-spreads/
     ├── gutters.json, review/, review-sheets/  # detect
@@ -636,6 +637,22 @@ workspace/[username]/[folder]/
 No time dimension and no sidecars. Outputs follow "Root-Level Tool Outputs" above.
 Workspace folders are what Dagster's `workspace` partitions list (`workspace/[username]/[folder]`).
 A workspace folder isn't necessarily a collection: it can be part of one, or span several.
+
+Usernames starting with `_` are reserved for system scratch space and are never listed as
+workspace folders (so never become partitions). `/workspace/_scratch/[job id]/` is where
+`digtk remediate-pdf` (Dagster's `workspace_pdf_remediation`) runs the tools on a copy of
+one PDF. Besides `source/` and `derivatives/` it holds `remediation/`: the job's
+`manifest.json` (paths, steps, tool options, page count, written by `init`) and one
+`pages-<range>.json` status file per `page` run. Per-page results (alt text, the tag-pdf text
+layer in `accessibility/<pdf>/<page>/text-layer.json`, layouts, figures) are cached under
+`derivatives/`, so page ranges can run in separate processes before `finish` assembles the
+tagged PDF. The folder is deleted when `run` or `finish` ends.
+
+The bridge service (`services/bridge`) keeps each request in the requesting user's
+workspace as `remediation-[YYYYMMDDTHHMMSS]-[rand]/`, with `request.json` (client, context,
+files, run ids, `expiresAt`), the uploaded PDFs in `input/` and the tagged PDFs in `output/`.
+It has no `source/` directory, so it isn't a workspace folder in the sense above. These folders
+are temporary: the `bridge-cleanup` CronJob deletes them once they expire.
 
 ## Multi-Part Items
 

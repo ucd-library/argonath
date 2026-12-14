@@ -26,9 +26,16 @@ alt-text/layout derivatives read. A PDF that arrives already tagged is
 inspected first (existing_tags.inspect()): sound tags are kept and only what
 they lack is added; faulty ones are replaced, and the result records why.
 
+prepare_tag_pdf_pages(): tag_pdf()'s per-page work (text layer, vision
+layout, figures) for some or all of a PDF's pages, cached per page so separate
+processes can each take a page range and a final tag_pdf() only assembles —
+see digtk.models.remediation. tag_pdf() goes through the same cached per-page
+functions, so both paths share one implementation.
+
 Neither entry point reads anything `digtk showcase image|pdf derivatives`
 publishes — both prepare their own inputs in-process (see digtk.models.prep).
 """
+import hashlib
 import json
 import os
 import shutil
@@ -49,11 +56,24 @@ LAYOUT_LINK_RELATION = f"{ARGONATH_NS}layoutOf"
 TAGGED_PDF_LINK_RELATION = f"{ARGONATH_NS}taggedPdfOf"
 SEARCHABLE_PDF_LINK_RELATION = f"{ARGONATH_NS}searchablePdfOf"
 DOCUMENT_TEXT_LINK_RELATION = f"{ARGONATH_NS}documentTextOf"
+TEXT_LAYER_LINK_RELATION = f"{ARGONATH_NS}textLayerOf"
+
+# Per-page text-layer cache (see _cached_page_words()), next to layout.json.
+TEXT_LAYER_FILE = "text-layer.json"
+# Bump when _page_words()' output changes for the same inputs, to drop old caches.
+TEXT_LAYER_VERSION = 1
 
 # Not for Tesseract ('lang' is BCP-47 here).
-_NON_TESSERACT_OPTS = {"lang", "min_conf", "files", "reuse_ocr", "correct", "skip_existing",
+_NON_TESSERACT_OPTS = {"lang", "min_conf", "files", "pages", "reuse_ocr", "correct", "skip_existing",
                        "name", "title", "base_sources", "alt_paths", "mode", "embed_fonts",
-                       "figures", "geometry", "keep_tags"}
+                       "figures", "geometry", "text_flags", "keep_tags"}
+# Tesseract-opts keys that only affect tagging, never a page's words — left out
+# of the text-layer cache key so changing them doesn't redo OCR.
+_TAG_ONLY_OPTS = {"strict", "lookahead", "tables", "paragraphs", "validate", "vision_width",
+                  "collection_context", "max_alt_chars", "transcribe_text", "comic"}
+
+# _file_sha1() memo: (path, size, mtime_ns) -> sha1.
+_SHA1_MEMO = {}
 TAG_MODES = ("auto", "inplace", "rebuild")
 GEOMETRIES = ("tesseract", "qwen")
 
@@ -66,6 +86,47 @@ def _check_geometry(opts):
     geometry = opts.get("geometry", "tesseract")
     if geometry not in GEOMETRIES:
         raise ValueError(f"unknown geometry {geometry!r} (use one of {', '.join(GEOMETRIES)})")
+
+
+def _check_mode(opts):
+    """Raise on an unknown tag-pdf mode.
+
+    :raises ValueError: If opts['mode'] isn't one of TAG_MODES.
+    """
+    mode = opts.get("mode", "auto")
+    if mode not in TAG_MODES:
+        raise ValueError(f"unknown tag-pdf mode {mode!r} (use one of {', '.join(TAG_MODES)})")
+
+
+def _document_mode(pages, opts):
+    """Decide whether one PDF is tagged in place or rebuilt.
+
+    :param list[dict] pages: stage_pages() entries of one PDF (any subset of its pages).
+    :param dict opts: 'mode' ('auto' default — in place when any page of the
+        whole PDF has extractable text, else rebuild; 'inplace'; 'rebuild').
+    :returns: (inplace, text_flags) — text_flags has one bool per page of the
+        whole PDF ([] in rebuild mode).
+    :rtype: tuple[bool, list[bool]]
+    """
+    mode = opts.get("mode", "auto")
+    text_flags = pdf_inplace.text_pages(pages[0]["pdf_path"]) if mode != "rebuild" else []
+    return mode == "inplace" or (mode == "auto" and any(text_flags)), text_flags
+
+
+def _page_opts(opts, flat):
+    """_page_words() opts for a document's step opts.
+
+    :param dict opts: tag_pdf()/build_pdf() step opts.
+    :param bool flat: True when tagging in place (OCR laid over the original page).
+    :returns: {'tesseract_opts', 'reuse_ocr', 'correct', 'geometry', 'flat'}
+    :rtype: dict
+    """
+    # Tesseract gets its own 'lang' from CONFIG
+    return {
+        "tesseract_opts": {k: v for k, v in opts.items() if k not in _NON_TESSERACT_OPTS},
+        "reuse_ocr": opts.get("reuse_ocr", True), "correct": bool(opts.get("correct")),
+        "geometry": opts.get("geometry", "tesseract"), "flat": flat,
+    }
 
 
 def _generate_and_write(item, vision_image, source_files, rel_path, metadata, opts):
@@ -115,9 +176,10 @@ def generate_alt_text(target, opts={}):
         transcribe_text, tone, language, max_alt_chars, extra_instructions,
         want_description, want_long), 'skip_existing' (bool — skip pages
         whose alt-text.json exists), plus 'model' forwarded to the Samwise chat call —
-        see alt_utils.generate_alt() — 'vision_width' (see prep.vision_image()), and
+        see alt_utils.generate_alt() — 'vision_width' (see prep.vision_image()),
         'files' (set[str], optional — only these source filenames; naming still
-        follows the whole item, see digtk.models.ocr.run_ocr()).
+        follows the whole item, see digtk.models.ocr.run_ocr()), and 'pages'
+        (set[int], optional — only these PDF page numbers, see prep.stage_pages()).
     :returns: {"status": "success"|"partial", "ark": str|None, "item": str
         (see items.item_id()),
         "images": {filename: {"alt": str, "description": str|None, "flags":
@@ -147,7 +209,7 @@ def generate_alt_text(target, opts={}):
     images, pdfs, failed = {}, {}, []
 
     with tempfile.TemporaryDirectory() as tmp_dir:
-        pages = prep.stage_pages(item, tmp_dir, opts={"files": opts.get("files")})
+        pages = prep.stage_pages(item, tmp_dir, opts={"files": opts.get("files"), "pages": opts.get("pages")})
         for page in pages:
             label = (f"{page['filename']} page {page['page_no']}/{page['count']}"
                      if page["kind"] == "pdf" else page["filename"])
@@ -225,8 +287,9 @@ def _page_words(item, page, tmp_dir, opts):
         'correct' (bool), 'flat' (bool — never deskew and skip the display
         image, for OCR laid over an original page), 'geometry' ('tesseract'
         default, or 'qwen' — see _vision_page_words()).
-    :returns: {'display' (None when flat), 'words', 'text', 'sources',
-        'reused' (bool), 'changes' (int|None — None when not corrected)}
+    :returns: {'display' (None when flat), 'deskew' (bool — of the display
+        render), 'words', 'text', 'sources', 'reused' (bool), 'changes'
+        (int|None — None when not corrected)}
     :rtype: dict
     """
     tesseract_opts = opts["tesseract_opts"]
@@ -261,6 +324,7 @@ def _page_words(item, page, tmp_dir, opts):
     transcript = page_ocr["transcript"] if reused else None
     return {
         "display": None if flat else prep.display_image(page, tmp_dir, {**tesseract_opts, "deskew": deskew}),
+        "deskew": deskew,
         "words": words,
         "text": transcript.strip() if transcript else " ".join(w["text"] for w in words),
         "sources": sources,
@@ -288,12 +352,114 @@ def _vision_page_words(item, page, tmp_dir, opts):
     vision = ocr.vision_lines(item, page, display, tmp_dir, tesseract_opts)
     return {
         "display": None if opts.get("flat") else display,
+        "deskew": False,
         "words": vision["lines"],
         "text": "\n".join(line["text"] for line in vision["lines"]),
         "sources": [vision["path"]] if vision["path"] else [],
         "reused": False,
         "changes": 0 if opts.get("correct") else None,
     }
+
+
+def _file_sha1(path):
+    """SHA-1 of a local file, memoized while the file is unchanged.
+
+    :param str path: Local file.
+    :rtype: str
+    """
+    stat = os.stat(path)
+    memo_key = (path, stat.st_size, stat.st_mtime_ns)
+    if memo_key not in _SHA1_MEMO:
+        digest = hashlib.sha1()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+        _SHA1_MEMO[memo_key] = digest.hexdigest()
+    return _SHA1_MEMO[memo_key]
+
+
+def _optional_sha1(path):
+    """
+    :param str path: 'cask:/...' path.
+    :returns: SHA-1 of the file's bytes, or None if it doesn't exist.
+    :rtype: str|None
+    """
+    try:
+        return hashlib.sha1(fs.read(path)).hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def _text_layer_key(item, page, opts):
+    """Fingerprint of everything that decides a page's _page_words() result.
+
+    Covers the source binary's bytes, the OCR/geometry settings, and the
+    upstream files _page_words() would read (the `ocr` step's hOCR, record and
+    transcript, or the cached Qwen lines), so re-running OCR invalidates it.
+
+    :param ItemLocation item: Resolved item location.
+    :param dict page: A prep.stage_pages() entry.
+    :param dict opts: _page_opts() result.
+    :returns: Hex digest.
+    :rtype: str
+    """
+    upstream = []
+    if opts.get("geometry") == "qwen":
+        upstream.append("qwen-lines.json")
+    elif opts.get("reuse_ocr", True):
+        upstream += ["ocr.hocr", "ocr-result.json"] + (["transcript.txt"] if opts.get("correct") else [])
+    doc = {
+        "version": TEXT_LAYER_VERSION,
+        "source": _file_sha1(page.get("pdf_path") or page["local_path"]),
+        "page_no": page["page_no"],
+        "tesseract_opts": {k: v for k, v in opts["tesseract_opts"].items() if k not in _TAG_ONLY_OPTS},
+        "flat": bool(opts.get("flat")), "geometry": opts.get("geometry", "tesseract"),
+        "correct": bool(opts.get("correct")), "reuse_ocr": opts.get("reuse_ocr", True),
+        "upstream": {name: _optional_sha1(ocr.page_output_path(item, page, name)) for name in upstream},
+    }
+    return hashlib.sha1(json.dumps(doc, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _cached_page_words(item, page, tmp_dir, opts):
+    """_page_words(), cached as accessibility/<name>/<page_no>/text-layer.json.
+
+    A cache made from the same inputs (see _text_layer_key()) is used as is —
+    only the display render (not flat) is redone, from the cached deskew, with
+    no OCR. Otherwise the page is rasterized, _page_words() runs, and the
+    result is cached. Words are cached before any min_conf filtering.
+
+    :param ItemLocation item: Resolved item location.
+    :param dict page: A prep.stage_pages() entry.
+    :param str tmp_dir: Local working directory.
+    :param dict opts: _page_opts() result plus 'name' (output dir under
+        accessibility/), 'page_no' (int — the page's number in that document)
+        and 'raster_opts' (prep.rasterize() opts).
+    :returns: _page_words()'s shape, plus 'cached' (bool).
+    :rtype: dict
+    """
+    rel_parts = ("accessibility", opts["name"], str(opts["page_no"]), TEXT_LAYER_FILE)
+    path = items.dest_dir(item, "/".join(rel_parts[:-1])) + "/" + TEXT_LAYER_FILE
+    cached = _read_json_derivative(path)
+    if cached and cached.get("key") == _text_layer_key(item, page, opts):
+        display = None
+        if not opts.get("flat"):
+            prep.rasterize(page, tmp_dir, opts["raster_opts"])
+            display = prep.display_image(page, tmp_dir, {**opts["tesseract_opts"], "deskew": cached["deskew"]})
+        return {**{k: cached[k] for k in ("deskew", "words", "text", "sources", "reused", "changes")},
+                "display": display, "cached": True}
+
+    prep.rasterize(page, tmp_dir, opts["raster_opts"])
+    result = _page_words(item, page, tmp_dir, opts)
+    # Keyed after the work: the Qwen path writes its own upstream cache as it goes.
+    doc = {"key": _text_layer_key(item, page, opts),
+           **{k: result[k] for k in ("deskew", "words", "text", "sources", "reused", "changes")}}
+    derivative.write(
+        type=item.dest_type, collection=item.collection,
+        rel_path=items.dest_rel(item, *rel_parts), data=json.dumps(doc, ensure_ascii=False).encode("utf-8"),
+        source_files=[page["source_path"]] + result["sources"],
+        opts={**items.dest_opts(item), "replace": True, "link_relation": TEXT_LAYER_LINK_RELATION},
+    )
+    return {**result, "cached": False}
 
 
 def _publish_file(item, local_path, rel_parts, source_files, link_relation):
@@ -364,17 +530,15 @@ def _build_document(item, pages, tmp_dir, opts):
     """
     name, title = opts["name"], opts["title"]
     min_conf = opts.get("min_conf", CONFIG["accessibility"]["min_word_confidence"])
-    # Tesseract gets its own 'lang' from CONFIG
-    tesseract_opts = {k: v for k, v in opts.items() if k not in _NON_TESSERACT_OPTS}
-    page_opts = {"tesseract_opts": tesseract_opts, "reuse_ocr": opts.get("reuse_ocr", True),
-                 "correct": bool(opts.get("correct")), "geometry": opts.get("geometry", "tesseract")}
+    page_opts = _page_opts(opts, flat=False)
     source_files = list(opts["base_sources"])
 
     local_images, words_per_page, texts = [], [], []
     ocr_stats = {"reused_ocr_pages": 0, "corrections": 0}
     uncorrected = []
     for page_no, page in enumerate(pages, start=1):
-        page_words = _page_words(item, page, tmp_dir, page_opts)
+        page_words = _cached_page_words(item, page, tmp_dir, {
+            **page_opts, "name": name, "page_no": page_no, "raster_opts": opts})
         local_images.append(page_words["display"])
         words_per_page.append(pdf_utils.filter_min_conf(page_words["words"], min_conf))
         texts.append(page_words["text"])
@@ -406,22 +570,77 @@ def _build_document(item, pages, tmp_dir, opts):
     })
 
 
-def _vision_images(pages, tmp_dir, opts):
-    """Resized JPEGs of each page for vision calls (prep.vision_image()).
+def _vision_image_getter(page, tmp_dir, opts):
+    """A lazy, memoized resized JPEG of one page for vision calls (prep.vision_image()).
 
-    Full rasters are too large to send; boxes are fractions, so size doesn't matter.
+    Full rasters are too large to send; boxes are fractions, so size doesn't
+    matter. Lazy so pages whose layout/figures are already cached are never
+    rasterized for them.
 
-    :param list[dict] pages: The document's pages; PDF pages are rasterized if needed.
+    :param dict page: A prep.stage_pages() entry; a PDF page is rasterized if needed.
     :param str tmp_dir: Local working directory.
     :param dict opts: prep.vision_image() and rasterize opts.
-    :rtype: list[str]
+    :returns: Callable returning the local image path.
+    :rtype: callable
     """
-    images = []
-    for page in pages:
-        if page["kind"] == "pdf":
-            prep.rasterize(page, tmp_dir, opts)
-        images.append(prep.vision_image(page, tmp_dir, opts))
-    return images
+    made = []
+
+    def get():
+        if not made:
+            if page["kind"] == "pdf":
+                prep.rasterize(page, tmp_dir, opts)
+            made.append(prep.vision_image(page, tmp_dir, opts))
+        return made[0]
+    return get
+
+
+def _page_layout(item, page, page_no, get_image, source_files, opts):
+    """One page's vision layout: the cached layout.json if current, else made and cached.
+
+    :param ItemLocation item: Resolved item location.
+    :param dict page: A prep.stage_pages() entry.
+    :param int page_no: The page's number in the document.
+    :param callable get_image: Returns the page's vision image (see _vision_image_getter()).
+    :param list[str] source_files: Lineage list; the layout read or written is appended.
+    :param dict opts: 'name' (output dir under accessibility/), plus layout.page_layout() opts.
+    :returns: The layout, or None when the model's output was unusable.
+    :rtype: dict|None
+    """
+    name = opts["name"]
+    layout_path = items.dest_dir(item, f"accessibility/{name}/{page_no}") + "/layout.json"
+    lay = _read_json_derivative(layout_path)
+    if layout.is_current(lay):
+        source_files.append(layout_path)
+        return lay
+    lay = layout.page_layout(get_image(), opts)
+    if lay is not None:
+        layout_write = derivative.write(
+            type=item.dest_type, collection=item.collection,
+            rel_path=items.dest_rel(item, "accessibility", name, str(page_no), "layout.json"),
+            data=json.dumps(lay).encode(), source_files=[page["source_path"]],
+            opts={**items.dest_opts(item), "replace": True, "link_relation": LAYOUT_LINK_RELATION},
+        )
+        source_files.append(layout_write["path"])
+    return lay
+
+
+def _append_reviews(item, new_rows, opts):
+    """Append newly detected figures to each source file's review CSV.
+
+    Skipped (with a log line) for a page subset ('pages'): page ranges run in
+    parallel would race on the same CSV.
+
+    :param ItemLocation item: Resolved item location.
+    :param dict new_rows: {filename: (source_path, rows)}.
+    :param dict opts: Step opts.
+    :returns: {filename: review CSV path}, for the files appended to.
+    :rtype: dict
+    """
+    if new_rows and opts.get("pages"):
+        utils.log(f"page subset: not adding {sum(len(r) for _, r in new_rows.values())} figure(s) to the review CSV")
+        return {}
+    return {filename: figures.append_review(item, filename, source_path, rows)
+            for filename, (source_path, rows) in new_rows.items()}
 
 
 def _alt_and_layouts(item, pages, tmp_dir, source_files, opts):
@@ -438,8 +657,7 @@ def _alt_and_layouts(item, pages, tmp_dir, source_files, opts):
     :returns: {'alt': [str|None], 'layouts': list|None, 'figures': list|None}
     :rtype: dict
     """
-    name = opts["name"]
-    images = _vision_images(pages, tmp_dir, opts) if opts.get("tables") or opts.get("figures") else []
+    images = [_vision_image_getter(page, tmp_dir, opts) for page in pages]
     alt = []
     for alt_path in opts["alt_paths"]:
         alt_doc = _read_json_derivative(alt_path)
@@ -449,23 +667,8 @@ def _alt_and_layouts(item, pages, tmp_dir, source_files, opts):
 
     layouts = None
     if opts.get("tables"):
-        layouts = []
-        for page_no, (page, local_path) in enumerate(zip(pages, images), start=1):
-            layout_path = items.dest_dir(item, f"accessibility/{name}/{page_no}") + "/layout.json"
-            lay = _read_json_derivative(layout_path)
-            if layout.is_current(lay):
-                source_files.append(layout_path)
-            else:
-                lay = layout.page_layout(local_path, opts)
-                if lay is not None:
-                    layout_write = derivative.write(
-                        type=item.dest_type, collection=item.collection,
-                        rel_path=items.dest_rel(item, "accessibility", name, str(page_no), "layout.json"),
-                        data=json.dumps(lay).encode(), source_files=[page["source_path"]],
-                        opts={**items.dest_opts(item), "replace": True, "link_relation": LAYOUT_LINK_RELATION},
-                    )
-                    source_files.append(layout_write["path"])
-            layouts.append(lay)
+        layouts = [_page_layout(item, page, page_no, get_image, source_files, opts)
+                   for page_no, (page, get_image) in enumerate(zip(pages, images), start=1)]
     specs = _figure_specs(item, pages, images, alt, opts) if opts.get("figures") else None
     return {"alt": alt, "layouts": layouts, "figures": specs}
 
@@ -477,7 +680,7 @@ def _figure_specs(item, pages, images, alt, opts):
 
     :param ItemLocation item: Resolved item location.
     :param list[dict] pages: The document's pages.
-    :param list[str] images: Local page images.
+    :param list[callable] images: Per-page vision image getters (see _vision_image_getter()).
     :param list alt: Per-page alt text (one page: reused for its main figure).
     :param dict opts: figures.describe() opts.
     :rtype: list[list[dict]]
@@ -495,8 +698,7 @@ def _figure_specs(item, pages, images, alt, opts):
             new_rows.setdefault(filename, (page["source_path"], []))[1].extend(
                 dict(f, page=page["page_no"] or 1) for f in figs)
         specs.append(figures.for_tagger(figs, keep_text=bool(opts.get("comic"))))
-    for filename, (source_path, rows) in new_rows.items():
-        figures.append_review(item, filename, source_path, rows)
+    _append_reviews(item, new_rows, opts)
     return specs
 
 
@@ -688,10 +890,8 @@ def _build_inplace_document(item, pages, tmp_dir, opts):
     """
     name, title = opts["name"], opts["title"]
     min_conf = opts.get("min_conf", CONFIG["accessibility"]["min_word_confidence"])
-    tesseract_opts = {k: v for k, v in opts.items() if k not in _NON_TESSERACT_OPTS | {"text_flags"}}
-    page_opts = {"tesseract_opts": tesseract_opts, "reuse_ocr": opts.get("reuse_ocr", True),
-                 "correct": bool(opts.get("correct")), "flat": True,
-                 "geometry": opts.get("geometry", "tesseract")}
+    page_opts = _page_opts(opts, flat=True)
+    tesseract_opts = page_opts["tesseract_opts"]
     stats = {"mode": "inplace", "ocr_pages": 0, "reused_ocr_pages": 0, "corrections": 0}
     if opts.get("keep_tags", True) and all(opts["text_flags"]):
         kept, existing = _keep_existing_tags(item, pages, tmp_dir, opts)
@@ -712,8 +912,8 @@ def _build_inplace_document(item, pages, tmp_dir, opts):
     for index, (page, has_text) in enumerate(zip(pages, opts["text_flags"])):
         if has_text:
             continue
-        prep.rasterize(page, tmp_dir, tesseract_opts)
-        page_words = _page_words(item, page, tmp_dir, page_opts)
+        page_words = _cached_page_words(item, page, tmp_dir, {
+            **page_opts, "name": name, "page_no": index + 1, "raster_opts": tesseract_opts})
         layers[index] = {"words": pdf_utils.filter_min_conf(page_words["words"], min_conf),
                          "scale": widths[index] * scale}
         texts[index] = page_words["text"]
@@ -812,9 +1012,7 @@ def tag_pdf(target, opts={}):
         return {"status": "success", "ark": item.ark, "item": items.item_id(item), "pdfs": pdfs}
 
     _check_geometry(opts)
-    mode = opts.get("mode", "auto")
-    if mode not in TAG_MODES:
-        raise ValueError(f"unknown tag-pdf mode {mode!r} (use one of {', '.join(TAG_MODES)})")
+    _check_mode(opts)
     with tempfile.TemporaryDirectory() as tmp_dir:
         pages_by_pdf = {}
         stage_opts = {"formats": {"pdf"}, "files": todo if pdfs else files, "rasterize": False}
@@ -829,19 +1027,185 @@ def tag_pdf(target, opts={}):
                 **opts, "name": filename, "title": metadata.get("title") or item.ark or pages[0]["stem"],
                 "base_sources": [source_path] + _sidecar_sources(item), "alt_paths": alt_paths,
             }
-            text_flags = pdf_inplace.text_pages(pages[0]["pdf_path"]) if mode != "rebuild" else []
-            # auto: in place if any text
-            if mode == "inplace" or (mode == "auto" and any(text_flags)):
+            inplace, text_flags = _document_mode(pages, opts)
+            if inplace:
                 utils.log(f"{filename}: tagging in place ({sum(text_flags)}/{len(pages)} page(s) with text)")
                 # only auto weighs the PDF's own tags; naming a mode forces new ones
                 pdfs[filename] = _build_inplace_document(item, pages, tmp_dir, {
-                    **doc_opts, "text_flags": text_flags, "keep_tags": mode == "auto"})
+                    **doc_opts, "text_flags": text_flags, "keep_tags": opts.get("mode", "auto") == "auto"})
                 continue
-            for page in pages:
-                prep.rasterize(page, tmp_dir, opts)
+            # pages are rasterized as needed (see _cached_page_words())
             pdfs[filename] = {**_build_document(item, pages, tmp_dir, doc_opts), "mode": "rebuild"}
 
     return {"status": "success", "ark": item.ark, "item": items.item_id(item), "pdfs": pdfs}
+
+
+def prepare_tag_pdf_pages(target, opts={}):
+    """Do tag_pdf()'s per-page work for some or all pages, caching each page's results.
+
+    For each page of each PDF binary, with the same mode decision as tag_pdf()
+    (see _document_mode()): the text layer (_cached_page_words() — skipped for
+    pages with text when tagging in place), with opts['tables'] the vision
+    layout (_page_layout()), and with opts['figures'] the page's figures
+    (figures.page_figures()). A later tag_pdf() with the same opts finds all of
+    it cached and only assembles, tags and validates — so page ranges can run
+    in separate processes first (see digtk.models.remediation). Anything not
+    cached (a failed page) is simply done by tag_pdf() itself. A PDF whose own
+    tags tag_pdf() will likely keep is skipped (see likely_keeps_existing_tags()).
+
+    :param str|digtk.lib.items.ItemLocation target: Item ARK, 'cask:/workspace/...'
+        item path, or a resolved location — see digtk.lib.items.resolve_target().
+    :param dict opts: tag_pdf()'s opts, plus 'pages' (set[int], optional —
+        only these page numbers of each PDF; new figures are then not added
+        to the review CSV, see _append_reviews()).
+    :returns: {"status": "success"|"partial", "ark", "item",
+        "pdfs": {filename: {"pages": {page_no_str: {"text_layer": "cached"|"built"|
+            "page has text", "layout": bool (with 'tables'), "figures": int (with
+            'figures')}}} or {"skipped": reason, ...paths}},
+        "failed": [{"file", "page", "stage": "tag-pdf-pages", "error"}]}
+    :rtype: dict
+    :raises LookupError: If the target doesn't resolve to an item.
+    :raises ValueError: If the item has no PDF binaries, or on a bad mode/geometry.
+    :raises RuntimeError: If every page failed.
+    """
+    item = items.resolve_target(target)
+    _, pdf_paths = prep.partition_by_format(item.bronze_binary_paths)
+    if not pdf_paths:
+        raise ValueError(f"no PDF binaries found among this item's sources: {item.bronze_binary_paths}")
+    _check_geometry(opts)
+    _check_mode(opts)
+    metadata = items.metadata_for(item)
+    files = opts.get("files")
+
+    pdfs, failed, todo = {}, [], set()
+    for path in pdf_paths:
+        filename = os.path.basename(path)
+        if files and filename not in files:
+            continue
+        skipped = _skip_if_built(item, filename, opts)
+        if skipped:
+            pdfs[filename] = skipped
+        else:
+            todo.add(filename)
+    result = {"status": "success", "ark": item.ark, "item": items.item_id(item), "pdfs": pdfs, "failed": failed}
+    if not todo:
+        return result
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        pages_by_pdf = {}
+        stage_opts = {"formats": {"pdf"}, "files": todo, "pages": opts.get("pages"), "rasterize": False}
+        for page in prep.stage_pages(item, tmp_dir, opts=stage_opts):
+            pages_by_pdf.setdefault(page["source_path"], []).append(page)
+
+        for pages in pages_by_pdf.values():
+            filename = pages[0]["filename"]
+            inplace, text_flags = _document_mode(pages, opts)
+            if inplace and likely_keeps_existing_tags(pages[0]["pdf_path"], {**opts, "text_flags": text_flags}):
+                utils.log(f"{filename}: existing tags are sound; tag-pdf keeps them, no page work to do")
+                pdfs[filename] = {"skipped": "existing tags are sound; tag-pdf keeps them"}
+                continue
+            page_opts = _page_opts(opts, flat=inplace)
+            doc_opts = {**opts, "name": filename,
+                        "title": metadata.get("title") or item.ark or pages[0]["stem"]}
+            review = figures.read_review(item, filename) if opts.get("figures") else {}
+            new_rows = {}
+            for page in pages:
+                label = f"{filename} page {page['page_no']}/{page['count']}"
+                utils.log(f"{label}: preparing tag-pdf page...")
+                try:
+                    page_result = _prepare_page(item, page, tmp_dir, {
+                        **doc_opts, "page_opts": page_opts, "inplace": inplace,
+                        "has_text": inplace and text_flags[page["page_no"] - 1],
+                        "review": review, "new_rows": new_rows,
+                    })
+                except Exception as e:  # noqa: BLE001 — skip just this page; tag_pdf() redoes it
+                    utils.warn(f"{label}: tag-pdf page prep failed, skipping page: {e}")
+                    failed.append({"file": filename, "page": page["page_no"], "stage": "tag-pdf-pages",
+                                   "error": str(e)})
+                    continue
+                pdfs.setdefault(filename, {"pages": {}})["pages"][str(page["page_no"])] = page_result
+            _append_reviews(item, new_rows, opts)
+
+    staged = sum(len(p) for p in pages_by_pdf.values())
+    if staged and len(failed) == staged:
+        raise RuntimeError(f"tag-pdf page prep failed for all {staged} page(s): {failed[0]['error']}")
+    if failed:
+        result["status"] = "partial"
+    return result
+
+
+def likely_keeps_existing_tags(pdf_path, opts={}):
+    """Whether tag_pdf() will probably keep this PDF's own tags (see _keep_existing_tags()).
+
+    Runs only _keep_existing_tags()' cheap checks: auto mode, every page has
+    text, existing_tags.inspect() finds usable tags, and no font needs
+    embedding. tag_pdf() can still reject the tags afterwards (veraPDF fails
+    with them kept), so callers that skip per-page work on a True answer must
+    check the tag_pdf() result's 'existing_tags' and redo it (see
+    digtk.models.remediation.finish()).
+
+    :param str pdf_path: Local copy of the PDF.
+    :param dict opts: tag_pdf() opts, plus 'text_flags' (list[bool], optional —
+        one per page of the whole PDF, see _document_mode(); read from the PDF
+        when not given).
+    :returns: True when the existing tags would be kept.
+    :rtype: bool
+    """
+    if opts.get("mode", "auto") != "auto":
+        return False
+    text_flags = opts.get("text_flags")
+    if text_flags is None:
+        text_flags = pdf_inplace.text_pages(pdf_path)
+    if not text_flags or not all(text_flags):
+        return False
+    report = existing_tags.inspect(pdf_path)
+    if not (report["tagged"] and report["usable"]):
+        return False
+    return not (opts.get("embed_fonts", True) and pdf_inplace.unembedded_fonts(pdf_path))
+
+
+def _prepare_page(item, page, tmp_dir, opts):
+    """prepare_tag_pdf_pages()'s work for one page.
+
+    :param ItemLocation item: Resolved item location.
+    :param dict page: A prep.stage_pages() PDF entry.
+    :param str tmp_dir: Local working directory.
+    :param dict opts: Step opts plus 'name', 'title', 'page_opts' (_page_opts()),
+        'inplace' (bool), 'has_text' (bool — page keeps its own text),
+        'review' (read_review() rows) and 'new_rows' (dict, updated in place
+        with freshly detected figures — see _append_reviews()).
+    :returns: The page's prepare_tag_pdf_pages() entry.
+    :rtype: dict
+    """
+    page_result = {}
+    if opts["has_text"]:
+        page_result["text_layer"] = "page has text"
+    else:
+        page_opts = opts["page_opts"]
+        # Same raster opts as tag_pdf(): its in-place path rasterizes with the Tesseract opts.
+        raster_opts = page_opts["tesseract_opts"] if opts["inplace"] else opts
+        words = _cached_page_words(item, page, tmp_dir, {
+            **page_opts, "name": opts["name"], "page_no": page["page_no"], "raster_opts": raster_opts})
+        page_result["text_layer"] = "cached" if words["cached"] else "built"
+
+    get_image = _vision_image_getter(page, tmp_dir, opts)
+    if opts.get("tables"):
+        page_result["layout"] = _page_layout(item, page, page["page_no"], get_image, [], opts) is not None
+    if opts.get("figures"):
+        # As _figure_specs(): a one-page document's alt text names its main figure.
+        page_alt = None
+        if page["count"] == 1:
+            alt_path = items.dest_dir(item, f"accessibility/{opts['name']}/{page['page_no']}") + "/alt-text.json"
+            page_alt = (_read_json_derivative(alt_path) or {}).get("alt") or None
+        fig_opts = {k: v for k, v in opts.items()
+                    if k not in ("figures", "page_opts", "inplace", "has_text", "review", "new_rows")}
+        figs, fresh = figures.page_figures(item, page, get_image, {
+            **fig_opts, "review": opts["review"], "page_alt": page_alt})
+        if fresh:
+            opts["new_rows"].setdefault(page["filename"], (page["source_path"], []))[1].extend(
+                dict(f, page=page["page_no"]) for f in figs)
+        page_result["figures"] = len(figs)
+    return page_result
 
 
 # build_pdf()'s output dir under accessibility/.
@@ -902,7 +1266,9 @@ def detect_figures(target, opts={}):
         item path, or a resolved location — see digtk.lib.items.resolve_target().
     :param dict opts: figures.describe() opts (collection_context,
         transcribe_text, max_alt_chars, ...), 'vision_width' (see
-        prep.vision_image()), 'files' (set[str], optional).
+        prep.vision_image()), 'files' (set[str], optional), 'pages' (set[int],
+        optional — only these PDF page numbers; the review CSV is then left
+        alone, since parallel page runs would race on it — see _append_reviews()).
     :returns: {"status": "success"|"partial", "ark", "item",
         "files": {filename: {"pages": {page_no_str: {"figures": int,
             "tagged": int, "fresh": bool}}, "review_path": str|None}},
@@ -921,7 +1287,7 @@ def detect_figures(target, opts={}):
 
     files, failed, new_rows = {}, [], {}
     with tempfile.TemporaryDirectory() as tmp_dir:
-        pages = prep.stage_pages(item, tmp_dir, opts={"files": opts.get("files")})
+        pages = prep.stage_pages(item, tmp_dir, opts={"files": opts.get("files"), "pages": opts.get("pages")})
         reviews = {}
         for page in pages:
             filename = page["filename"]
@@ -943,8 +1309,8 @@ def detect_figures(target, opts={}):
                 "figures": len(figs), "tagged": len(figures.for_tagger(figs)), "fresh": fresh,
             }
 
-    for filename, (source_path, rows) in new_rows.items():
-        files[filename]["review_path"] = figures.append_review(item, filename, source_path, rows)
+    for filename, path in _append_reviews(item, new_rows, opts).items():
+        files[filename]["review_path"] = path
     if pages and not files:
         raise RuntimeError(f"figures failed for all {len(pages)} page(s): {failed[0]['error']}")
     return {"status": "partial" if failed else "success", "ark": item.ark,

@@ -301,7 +301,8 @@ def run_ocr(target, opts={}):
         PDF pages with extractable text are skipped unless 'ocr_text_pages'. 'files' (set[str],
         optional) limits the run to those source filenames; output naming
         still follows the whole item, so a per-file run writes exactly the
-        paths a whole-item run would.
+        paths a whole-item run would. 'pages' (set[int], optional) likewise
+        limits it to those PDF page numbers (see prep.stage_pages()).
     :returns: {"status": "success"|"partial", "ark": str|None, "item": str
         (see items.item_id()),
         "images": {filename: {"tesseract_confidence": float, "hocr_path":
@@ -329,14 +330,16 @@ def run_ocr(target, opts={}):
         )
     want_vision = opts.get("vision", True)
     tesseract_opts = {k: v for k, v in opts.items()
-                      if k not in ("vision", "vision_width", "files", "skip_existing", "ocr_text_pages")}
+                      if k not in ("vision", "vision_width", "files", "pages", "skip_existing", "ocr_text_pages")}
     text_flags = {}  # staged PDF -> pages with text
 
     result = {"status": "success", "ark": item.ark, "item": items.item_id(item)}
     images, pdfs, failed = {}, {}, []
 
     with tempfile.TemporaryDirectory() as tmp_dir:
-        pages = prep.stage_pages(item, tmp_dir, opts={"files": opts.get("files"), "rasterize": False})
+        pages = prep.stage_pages(item, tmp_dir, opts={
+            "files": opts.get("files"), "pages": opts.get("pages"), "rasterize": False,
+        })
         for page in pages:
             label = _page_label(page)
             if page["kind"] == "pdf" and not opts.get("ocr_text_pages"):
@@ -401,7 +404,8 @@ def correct_ocr(target, opts={}):
         or a resolved location — see digtk.lib.items.resolve_target().
     :param dict opts: ocr_utils.correct_words() opts (min_sim,
         min_page_ratio), plus 'files' (set[str], optional) — only these
-        source filenames.
+        source filenames — and 'pages' (set[int], optional) — only these PDF
+        page numbers.
     :returns: {"status": "success"|"partial", "ark", "item",
         "images": {filename: {"changes": int, "path": "cask:/..."} or {"skipped": reason}},
         "pdfs": {filename: {"pages": {page_no_str: {same shape}}}},
@@ -423,7 +427,9 @@ def correct_ocr(target, opts={}):
     images, pdfs, failed = {}, {}, []
     text_flags = {}  # staged PDF -> pages with text
     with tempfile.TemporaryDirectory() as tmp_dir:
-        pages = prep.stage_pages(item, tmp_dir, opts={"files": opts.get("files"), "rasterize": False})
+        pages = prep.stage_pages(item, tmp_dir, opts={
+            "files": opts.get("files"), "pages": opts.get("pages"), "rasterize": False,
+        })
         for page in pages:
             label = _page_label(page)
             if page["kind"] == "pdf":

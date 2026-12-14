@@ -265,6 +265,29 @@ class WorkspaceRunConfig(ToolStepsConfig):
     )
 
 
+class PdfRemediationConfig(ToolStepsConfig):
+    """Config for lib.pipeline_remediation.workspace_pdf_remediation's
+    remediate_pdf op: one PDF in, one tagged PDF out, plus ToolStepsConfig's
+    tool options. Only the per-file steps (ocr, ocr_correct, alt_text,
+    figures, tag_pdf) apply, and tag_pdf must stay on. The remediation
+    defaults (alt text, tag-pdf, veraPDF, font embedding) are on.
+
+    `input` and `output` default to "" only because lib.utils.default_run_config()
+    builds the launchpad defaults with `cls()`; remediate_pdf rejects them empty.
+
+    :param str input: cask:/ path of the PDF to remediate.
+    :param str output: cask:/ path to write the tagged PDF to (replaced if it exists).
+    :param bool keep_scratch: Keep the /workspace/_scratch/<run id> folder for debugging.
+    """
+    input: str = Field("", description="cask:/ path of the PDF to remediate.")
+    output: str = Field("", description="cask:/ path to write the tagged PDF to (replaced if it exists).")
+    keep_scratch: bool = Field(False, description="Keep the /workspace/_scratch/<run id> folder for debugging.")
+    alt_text: bool = Field(True, description="Generate alt text.")
+    tag_pdf: bool = Field(True, description="Build the tagged PDF/UA-1 PDF (required).")
+    embed_fonts: bool = Field(True, description="tag-pdf: embed missing fonts with Ghostscript when tagging in place.")
+    validate: bool = Field(True, description="tag-pdf: run veraPDF on the tagged PDF.")
+
+
 class DerivativesConfig(Config):
     """Thumbnail widths; base of CollectionDerivativesConfig.
 

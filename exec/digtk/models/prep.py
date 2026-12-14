@@ -251,7 +251,10 @@ def stage_pages(item, tmp_dir, opts={}):
     :param dict opts: 'formats' (set[str], default {"image", "pdf"}) — only stage
         binaries of these formats; 'files' (set[str], optional) — only stage
         binaries with these filenames (one Dagster step per file — see
-        digtk.models.workspace.run()); 'raster_format' (str, default
+        digtk.models.workspace.run()); 'pages' (set[int], optional) — only
+        list these 1-indexed PDF page numbers (one Dagster step per page range —
+        see digtk.models.remediation); images are unaffected and 'count' stays
+        the PDF's full page count; 'raster_format' (str, default
         CONFIG["pdf"]["raster_format"]); 'rasterize' (bool, default True —
         False lists PDF pages with local_path None); anything else is
         forwarded to pdf_render.page_count()/rasterize_page().
@@ -266,6 +269,7 @@ def stage_pages(item, tmp_dir, opts={}):
     """
     formats = opts.get("formats", {"image", "pdf"})
     files = opts.get("files")
+    page_nos = opts.get("pages")
     image_paths, pdf_paths = partition_by_format(item.bronze_binary_paths)
     wanted = [
         path for path in item.bronze_binary_paths
@@ -287,6 +291,8 @@ def stage_pages(item, tmp_dir, opts={}):
 
         count = pdf_render.page_count(src["local_path"], opts)
         for page_index in range(count):
+            if page_nos and page_index + 1 not in page_nos:
+                continue
             page = {
                 **base, "kind": "pdf", "page_no": page_index + 1, "count": count,
                 "page_tag": page_tag(page_index, count), "local_path": None,

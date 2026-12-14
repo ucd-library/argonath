@@ -196,6 +196,7 @@ def fake_steps(monkeypatch):
     monkeypatch.setitem(workspace.STEPS, "split-apply", (recorder("split-apply"), {"image"}))
     monkeypatch.setitem(workspace.STEPS, "ocr", (recorder("ocr"), {"image", "pdf"}))
     monkeypatch.setitem(workspace.STEPS, "alt-text", (recorder("alt-text"), {"image", "pdf"}))
+    monkeypatch.setitem(workspace.STEPS, "tag-pdf-pages", (recorder("tag-pdf-pages"), {"pdf"}))
     monkeypatch.setitem(workspace.STEPS, "tag-pdf", (recorder("tag-pdf"), {"pdf"}))
     return calls
 
@@ -320,6 +321,51 @@ def test_run_with_a_pdf_file_runs_tag_pdf(monkeypatch, fake_steps, tracked):
     assert [name for name, _, _ in fake_steps] == ["ocr", "tag-pdf"]
 
 
+def test_run_with_pages_passes_them_through_and_labels_the_range(monkeypatch, fake_steps, tracked):
+    monkeypatch.setattr(workspace, "resolve_targets", lambda target, opts={}: [WS_ITEM])
+
+    result = workspace.run("x", opts={
+        "steps": ["tag-pdf", "alt-text", "tag-pdf-pages"],
+        "step_opts": {"tag-pdf": {"lang": "es"}, "alt-text": {"want_long": True}},
+        "files": ["document.pdf"], "pages": {1, 2, 3, 7},
+    })
+
+    assert [(name, opts) for name, _, opts in fake_steps] == [
+        ("alt-text", {"want_long": True, "files": {"document.pdf"}, "pages": {1, 2, 3, 7}}),
+        # tag-pdf-pages takes tag-pdf's options
+        ("tag-pdf-pages", {"lang": "es", "files": {"document.pdf"}, "pages": {1, 2, 3, 7}}),
+        ("tag-pdf", {"lang": "es", "files": {"document.pdf"}, "pages": {1, 2, 3, 7}}),
+    ]
+    label = "cask:/workspace/jdoe/box-12/source/folder-3#document.pdf@p1-3,7"
+    assert result["items"][0]["item"] == label
+    assert [c["stage"] for c in tracked] == ["alt-text", "tag-pdf-pages", "tag-pdf"]
+    assert {c["item_id"] for c in tracked} == {label}
+
+
+def test_run_rejects_pages_without_files(fake_steps):
+    with pytest.raises(ValueError, match="pages needs files"):
+        workspace.run("x", opts={"steps": ["alt-text"], "pages": {1}})
+
+
+@pytest.mark.parametrize("spec,pages", [
+    ("3", {3}), ("1-5,9", {1, 2, 3, 4, 5, 9}), (" 2 , 4-5 ", {2, 4, 5}), ("7-7", {7}),
+])
+def test_parse_pages(spec, pages):
+    assert workspace.parse_pages(spec) == pages
+
+
+@pytest.mark.parametrize("spec", ["", "0", "5-3", "a", "1-", "1,,2", "-2"])
+def test_parse_pages_rejects_bad_selections(spec):
+    with pytest.raises(ValueError):
+        workspace.parse_pages(spec)
+
+
+def test_format_pages_round_trips():
+    assert workspace.format_pages([9, 1, 2, 3, 5, 4]) == "1-5,9"
+    assert workspace.format_pages({4}) == "4"
+    assert workspace.parse_pages(workspace.format_pages({1, 3, 4, 10})) == {1, 3, 4, 10}
+
+
 def test_list_items_lists_each_folders_image_and_pdf_files(monkeypatch):
     monkeypatch.setattr(items, "list_workspace_items", lambda path: [
         "cask:/workspace/jdoe/box-12/source", "cask:/workspace/jdoe/box-12/source/folder-3",
@@ -342,3 +388,15 @@ def test_list_items_lists_each_folders_image_and_pdf_files(monkeypatch):
         {"item": "cask:/workspace/jdoe/box-12/source", "files": ["cover.jpg"]},
         {"item": "cask:/workspace/jdoe/box-12/source/folder-3", "files": ["a.pdf", "p1.tif"]},
     ]
+
+
+def test_list_folders_skips_reserved_scratch_users(monkeypatch):
+    monkeypatch.setattr(fs, "ls", _fake_ls({
+        "cask:/workspace": [("jdoe", "directory"), ("_scratch", "directory")],
+        "cask:/workspace/jdoe": [("box-12", "directory")],
+        "cask:/workspace/jdoe/box-12": [("source", "directory")],
+        "cask:/workspace/_scratch": [("run-1", "directory")],
+        "cask:/workspace/_scratch/run-1": [("source", "directory")],
+    }))
+
+    assert [f["key"] for f in workspace.list_folders()] == ["workspace/jdoe/box-12"]

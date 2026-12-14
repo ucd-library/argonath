@@ -399,7 +399,7 @@ def test_run_ocr_files_opt_keeps_whole_item_naming(monkeypatch, fake_derivative,
         "box-1/folder-3/text/photo-a-ocr.hocr", "box-1/folder-3/text/photo-a-transcript.txt",
         "box-1/folder-3/text/photo-a-ocr-result.json",
     }
-    assert fake_prep["stage_pages"] == [{"files": {"photo-a.tiff"}, "rasterize": False}]
+    assert fake_prep["stage_pages"] == [{"files": {"photo-a.tiff"}, "pages": None, "rasterize": False}]
     assert "files" not in fake_tesseract[0]["opts"]
 
 

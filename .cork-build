@@ -16,6 +16,10 @@
           "CASKFS_IMAGE=${caskfs.caskfs}"
         ]
       }
+    },
+    "bridge" : {
+      "contextPath" : "./services/bridge",
+      "dockerfile" : "./services/bridge/Dockerfile"
     }
   }
 }
