@@ -33,6 +33,8 @@ from digtk.models import alt_utils
 
 KINDS = ("photo", "chart", "diagram", "map", "drawing", "logo", "ornament")
 COMPLEX_KINDS = frozenset({"chart", "diagram", "map"})
+# Figure kind -> the alt text guide's image types that apply (alt_utils.GUIDE_BY_TYPE).
+_GUIDE_KINDS = {"photo": ["photo", "object"], "logo": ["drawing"], "ornament": []}
 # Comics / graphic novels ('comic' opt): the art carries the story but the
 # lettering is real text. Panels are described as scenes, with a long
 # description, never by re-reading their balloons, and the balloon text stays
@@ -120,7 +122,7 @@ def _describe_prompt(kind, caption, opts):
         "<item>: <what the picture shows>.\" For example \"Hand signal for lower the boom: arm "
         "out, thumb pointing down.\" or \"Step 3, seating the gasket: thumbs pressing it into "
         "the groove.\"" if label else "")
-    transcribe = ("If short text in the figure is significant and legible, quote it exactly."
+    transcribe = ("If short text in the figure is central to it and legible, quote it exactly."
                   if opts.get("transcribe_text", True) and not comic
                   else "Do not transcribe visible text.")
     extra = " ".join(x for x in (opts.get("extra_instructions", ""),
@@ -131,6 +133,9 @@ def _describe_prompt(kind, caption, opts):
 Collection context: {opts.get("collection_context") or "(none provided)"}
 Document: {opts.get("title") or "(untitled)"}.{page_line}
 Printed caption (context only — do not repeat it): {caption or "(none)"}{label_line}{nearby_line}
+
+Follow the UC Davis Library alt text writing guide:
+{alt_utils.guide_rules(_GUIDE_KINDS.get(kind, [kind]))}
 
 Write "alt": one sentence, at most {max_chars} characters, stating the figure's essential content. Never begin with "image of", "chart of", "picture of" or similar. Give what the figure is there to tell the reader, not incidental detail (clothing, drawing style, logos on a shirt). {transcribe}
 Tone: {opts.get("tone", "neutral, factual")}. Follow {opts.get("language", "en-US")} conventions. {extra}{long_ask}
@@ -267,33 +272,37 @@ def source_crop(page, image, bbox, opts={}):
     image's (the boxes were found on that image, and may not map).
 
     :param dict page: A prep.stage_pages() entry.
-    :param str image: The local page image detection ran on.
+    :param str|None image: The local page image detection ran on; None when
+        the box was measured on the PDF page itself, which needs a PDF page.
     :param list[float] bbox: Region in page fractions.
     :param dict opts: 'max_px' (int, default 1024).
     :rtype: ai.Image
+    :raises ValueError: With no image and no renderable PDF page.
     """
     max_px = opts.get("max_px", _CROP_MAX_PX)
     try:
-        seen = pymupdf.Pixmap(image)
-        aspect = seen.width / seen.height
+        seen = pymupdf.Pixmap(image) if image else None
+        aspect = seen.width / seen.height if seen else None
         if page.get("kind") == "pdf" and page.get("pdf_path"):
             with pymupdf.open(page["pdf_path"]) as doc:
                 pg = doc[(page.get("page_no") or 1) - 1]
                 r = pg.rect
-                if abs(r.width / r.height - aspect) <= _ASPECT_TOLERANCE * aspect:
+                if aspect is None or abs(r.width / r.height - aspect) <= _ASPECT_TOLERANCE * aspect:
                     clip = pymupdf.Rect(r.x0 + bbox[0] * r.width, r.y0 + bbox[1] * r.height,
                                         r.x0 + bbox[2] * r.width, r.y0 + bbox[3] * r.height)
                     zoom = min(max_px / max(clip.width, clip.height, 1.0), _SOURCE_DPI_MAX / 72.0)
                     pix = pg.get_pixmap(clip=clip, matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
                     return ai.Image(data=pix.tobytes("jpeg"), mimetype="image/jpeg")
         local = page.get("local_path")
-        if local and local != image:
+        if seen and local and local != image:
             full = pymupdf.Pixmap(local)
             if full.width > seen.width and \
                     abs(full.width / full.height - aspect) <= _ASPECT_TOLERANCE * aspect:
                 return crop(local, bbox, opts)
     except Exception:  # noqa: BLE001 — an unreadable source just means the plain crop
         pass
+    if not image:
+        raise ValueError(f"no source to crop a figure from: {page.get('filename')}")
     return crop(image, bbox, opts)
 
 

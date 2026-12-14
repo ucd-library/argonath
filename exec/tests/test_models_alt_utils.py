@@ -195,3 +195,27 @@ def test_generate_alt_forwards_chat_params(monkeypatch):
     monkeypatch.setattr(alt_utils.ai, "chat_completion", fake_chat)
     alt_utils.generate_alt("p.jpg", {}, opts={"max_tokens": 2000, "temperature": 0.0, "model": "m"})
     assert seen == {"image": "p.jpg", "max_tokens": 2000, "temperature": 0.0, "model": "m"}
+
+
+def test_guide_rules_gives_principles_and_the_named_types():
+    rules = alt_utils.guide_rules(["chart"])
+    assert "Describe meaning, not just appearance" in rules
+    assert "Do not repeat the caption" in rules
+    assert "key finding or trend" in rules
+    assert "Map:" not in rules
+    assert all(line.startswith("- ") for line in rules.splitlines())
+
+
+def test_guide_rules_covers_every_type_by_default_and_ignores_unknown_kinds():
+    every = alt_utils.guide_rules()
+    for advice in set(alt_utils.GUIDE_BY_TYPE.values()):
+        assert advice in every
+    # 'illustration' shares the drawing advice: listed once
+    assert every.count(alt_utils.GUIDE_BY_TYPE["drawing"]) == 1
+    assert alt_utils.guide_rules(["nonsense"]) == alt_utils.guide_rules([])
+
+
+def test_prompt_carries_the_library_guide():
+    prompt = alt_utils.build_alt_prompt({"title": "A page"})
+    assert "UC Davis Library alt text writing guide" in prompt
+    assert alt_utils.guide_rules() in prompt
