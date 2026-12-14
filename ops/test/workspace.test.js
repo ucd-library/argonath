@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { OPTION_FIELDS, STEP_FIELDS, buildFanOutConfig, parseSet, parseTarget, workspaceLaunch } from '../lib/workspace.js';
+import { ALL_OPTIONS, OPTION_FIELDS, STEP_FIELDS, buildFanOutConfig, parseSet, parseTarget, workspaceLaunch } from '../lib/workspace.js';
 
 describe('parseTarget', () => {
   it.each([
@@ -61,11 +61,20 @@ describe('buildFanOutConfig', () => {
     expect('validate' in config).toBe(false);
   });
 
-  it('expands all to every step', () => {
-    const config = buildFanOutConfig({ steps: 'all,vision,reuse-ocr,embed-fonts,validate' });
+  it('expands all to every step and the options a compliant result needs', () => {
+    const config = buildFanOutConfig({ steps: 'all' });
     for (const field of Object.values(STEP_FIELDS)) expect(config[field]).toBe(true);
-    for (const field of ['vision', 'reuse_ocr', 'embed_fonts', 'validate']) expect(config[field]).toBe(true);
-    expect('tables' in config).toBe(false);
+    for (const field of [
+      'vision', 'reuse_ocr', 'embed_fonts', 'validate',
+      'want_description', 'want_long', 'tables', 'paragraphs',
+    ]) expect(config[field]).toBe(true);
+    for (const name of ALL_OPTIONS) expect(config[OPTION_FIELDS[name]]).toBe(true);
+  });
+
+  it('leaves the options all does not need off unless named', () => {
+    const config = buildFanOutConfig({ steps: 'all' });
+    for (const field of ['strict', 'correct', 'skip_existing', 'ocr_text_pages']) expect(field in config).toBe(false);
+    expect(buildFanOutConfig({ steps: 'all,correct' }).correct).toBe(true);
   });
 
   it('turns on any on/off option named in --steps', () => {
@@ -78,7 +87,9 @@ describe('buildFanOutConfig', () => {
 
   it('only names real boolean WorkspaceRunConfig fields', () => {
     const src = fs.readFileSync(new URL('../../dagster/lib/configs.py', import.meta.url), 'utf8');
-    const body = src.split('class WorkspaceRunConfig')[1].split('\nclass ')[0];
+    // WorkspaceRunConfig inherits its step and option fields from ToolStepsConfig
+    const body = ['ToolStepsConfig', 'WorkspaceRunConfig']
+      .map(name => src.split(`class ${name}`)[1].split('\nclass ')[0]).join('\n');
     const bools = new Set([...body.matchAll(/^\s+(\w+): bool = Field/gm)].map(m => m[1]));
     for (const field of [...Object.values(STEP_FIELDS), ...Object.values(OPTION_FIELDS)]) {
       expect(bools.has(field), field).toBe(true);
@@ -87,8 +98,8 @@ describe('buildFanOutConfig', () => {
 
   it('takes the full step list from the docs example', () => {
     const steps = 'split-detect,split-apply,ocr,ocr-correct,alt-text,figures,pdf-build,tag-pdf,'
-      + 'vision,reuse-ocr,embed-fonts,validate';
-    expect(buildFanOutConfig({ steps })).toEqual(buildFanOutConfig({ steps: 'all,vision,reuse-ocr,embed-fonts,validate' }));
+      + 'vision,reuse-ocr,embed-fonts,validate,want-description,want-long,tables,paragraphs';
+    expect(buildFanOutConfig({ steps })).toEqual(buildFanOutConfig({ steps: 'all' }));
   });
 
   it('layers config file, then --steps, then --set', () => {

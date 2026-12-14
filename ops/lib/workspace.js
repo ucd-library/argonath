@@ -25,6 +25,12 @@ const OPTION_FIELDS = {
   'ocr-text-pages': 'ocr_text_pages',
 };
 
+// options "all" turns on: every one a compliant (PDF/UA, WCAG) result needs
+const ALL_OPTIONS = [
+  'vision', 'reuse-ocr', 'embed-fonts', 'validate',
+  'want-description', 'want-long', 'tables', 'paragraphs',
+];
+
 // `digtk workspace run` step -> config field
 const STEP_FIELDS = {
   'split-detect': 'split_detect',
@@ -81,7 +87,7 @@ function parseSet(pair) {
 /**
  * Build the fan_out_workspace config from a config file, --steps and --set.
  * Later layers win; --steps ticks only the listed steps and turns on listed options.
- * "all" in --steps means every step.
+ * "all" in --steps means every step plus the ALL_OPTIONS a compliant result needs.
  *
  * @param {Object} [opts={}] - Options.
  * @param {Object} [opts.config] - Parsed --config file (the fan_out_workspace config).
@@ -95,13 +101,14 @@ function buildFanOutConfig(opts = {}) {
   if (opts.steps) {
     let names = opts.steps.split(',').map(s => s.trim()).filter(Boolean);
     if (names.includes('all')) {
-      names = [...Object.keys(STEP_FIELDS), ...names.filter(n => n !== 'all')];
+      names = [...Object.keys(STEP_FIELDS), ...ALL_OPTIONS, ...names.filter(n => n !== 'all')];
     }
     const unknown = names.filter(n => !STEP_FIELDS[n] && !OPTION_FIELDS[n]);
     if (unknown.length) {
       throw new Error(
         `unknown step(s) ${unknown.join(', ')}; use ${Object.keys(STEP_FIELDS).join(', ')}, `
-        + `all, or options ${Object.keys(OPTION_FIELDS).join(', ')}`
+        + `all (every step plus ${ALL_OPTIONS.join(', ')}), `
+        + `or options ${Object.keys(OPTION_FIELDS).join(', ')}`
       );
     }
     for (const [step, field] of Object.entries(STEP_FIELDS)) {
@@ -131,7 +138,7 @@ function workspaceLaunch(target, opts = {}) {
   const fanOut = buildFanOutConfig(opts);
   // every step defaults to off
   if (!Object.values(STEP_FIELDS).some(field => fanOut[field] === true)) {
-    throw new Error('no steps selected: pass --steps, e.g. --steps all,vision,reuse-ocr,embed-fonts,validate');
+    throw new Error('no steps selected: pass --steps, e.g. --steps all');
   }
   const runConfig = Object.keys(fanOut).length
     ? { ops: { [FAN_OUT_OP]: { config: fanOut } } }
@@ -139,4 +146,4 @@ function workspaceLaunch(target, opts = {}) {
   return { jobName: JOB_NAME, partitionKey, runConfig };
 }
 
-export { STEP_FIELDS, OPTION_FIELDS, parseTarget, parseSet, buildFanOutConfig, workspaceLaunch };
+export { STEP_FIELDS, OPTION_FIELDS, ALL_OPTIONS, parseTarget, parseSet, buildFanOutConfig, workspaceLaunch };

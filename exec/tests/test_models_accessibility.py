@@ -4,7 +4,9 @@ import pytest
 
 from digtk.lib import derivative, fs, items, ocr_utils
 from digtk.lib.items import ItemLocation
-from digtk.models import accessibility, alt_utils, figures, layout, ocr, pdf_inplace, pdf_tag, pdf_utils, prep
+from digtk.models import (
+    accessibility, alt_utils, existing_tags, figures, layout, ocr, pdf_inplace, pdf_tag, pdf_utils, prep,
+)
 
 ARK = "ark:/87287/d7abc1234"
 
@@ -1164,3 +1166,183 @@ def test_unknown_geometry_raises(monkeypatch):
     _stub_lookups(monkeypatch, PDF_ITEM)
     with pytest.raises(ValueError, match="unknown geometry"):
         accessibility.tag_pdf(ARK, opts={"geometry": "ruler"})
+
+
+# --- tag_pdf and a PDF's own tags ---------------------------------------------
+
+SOUND = {"tagged": True, "usable": True, "pages": 2, "counts": {"Figure": 2, "H1": 1, "P": 4},
+         "figures": 2, "figures_without_alt": 2, "unmarked": 0, "problems": [], "fixable": ["FIGURE_ALT"]}
+FAULTY = {**SOUND, "usable": False, "unmarked": 9,
+          "problems": [{"code": "UNMARKED_CONTENT", "count": 9, "detail": "9 drawing operation(s) are untagged"}]}
+UNTAGGED = {"tagged": False, "usable": False, "pages": 2, "counts": {}, "figures": 0,
+            "figures_without_alt": 0, "unmarked": 0,
+            "problems": [{"code": "NOT_TAGGED", "count": 1, "detail": "no structure tree"}], "fixable": []}
+
+
+@pytest.fixture
+def fake_existing(monkeypatch, fake_inplace):
+    """A born-digital 2-page PDF that arrives tagged; existing_tags is stubbed."""
+    calls = {"inspect": [], "complete": None, "describe": [], "left_without_alt": 0}
+    monkeypatch.setattr(pdf_inplace, "text_pages", lambda path: [True, True])
+    monkeypatch.setattr(pdf_inplace, "page_texts", lambda path: ["Page one", "Page two"])
+    calls["report"] = SOUND
+    monkeypatch.setattr(existing_tags, "inspect", lambda path: calls["inspect"].append(path) or calls["report"])
+
+    def fake_complete(src, dest, title, opts={}):
+        calls["complete"] = {"src": src, "title": title, "opts": opts}
+        if opts.get("describe"):
+            calls["answers"] = [opts["describe"](0, [0.1, 0.1, 0.3, 0.3])]
+        with open(dest, "wb") as f:
+            f.write(b"KEPT")
+        return {"pages": 2, "figures": 2, "tables": 0, "headings": 1, "lists": 0, "paragraphs": 4,
+                "existing_tags": "kept", "alt_added": 2 - calls["left_without_alt"], "alt_from_figures": 0,
+                "figures_without_alt": calls["left_without_alt"]}
+    monkeypatch.setattr(existing_tags, "complete", fake_complete)
+    monkeypatch.setattr(accessibility.shutil, "copyfile",
+                        lambda src, dest: open(dest, "wb").write(b"ORIGINAL") and dest)
+    monkeypatch.setattr(figures, "page_text_blocks", lambda page: [])
+    monkeypatch.setattr(figures, "source_crop", lambda page, image, bbox, opts={}: "CROP")
+
+    def fake_describe(crop, kind, caption, opts={}):
+        calls["describe"].append({"crop": crop, "kind": kind, "opts": opts})
+        return "Caution symbol.", "Yellow triangle.", []
+    monkeypatch.setattr(figures, "describe", fake_describe)
+    monkeypatch.setattr(figures, "read_review", lambda item, filename: {})
+    monkeypatch.setattr(figures, "page_figures", lambda item, page, image, opts={}: ([], False))
+    return calls
+
+
+def _written(fake_derivative, name):
+    return next(w for w in fake_derivative if w["rel_path"].endswith(name))
+
+
+def test_tag_pdf_keeps_sound_existing_tags(monkeypatch, fake_derivative, fake_pdf_pipeline, fake_prep, fake_existing):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+
+    result = accessibility.tag_pdf(ARK, opts={"figures": True, "tables": True})["pdfs"]["document.pdf"]
+
+    assert result["existing_tags"] == {"found": True, "kept": True, "problems": [],
+                                       "figures": 2, "figures_without_alt": 0}
+    assert result["mode"] == "inplace" and result["compliant"] is True and result["alt_added"] == 2
+    assert fake_existing["complete"]["title"] == "Wine menu"
+    # the kept file is what gets published; the searchable copy is the original
+    assert _written(fake_derivative, "tagged.pdf")["data"] == b"KEPT"
+    assert _written(fake_derivative, "searchable.pdf")["data"] == b"ORIGINAL"
+    assert _written(fake_derivative, "text.txt")["data"].decode() == "Page one\fPage two\n"
+    assert fake_pdf_pipeline["validate_ua"]["pdf_path"].endswith("-kept.pdf")
+    # no layout pass for a PDF whose structure is kept
+    assert not any(w["rel_path"].endswith("layout.json") for w in fake_derivative)
+
+
+def test_kept_tags_describe_a_figure_no_detected_figure_covers(monkeypatch, fake_derivative, fake_pdf_pipeline,
+                                                               fake_prep, fake_existing):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+
+    accessibility.tag_pdf(ARK, opts={"figures": True, "collection_context": "Tractor manuals"})
+
+    assert fake_existing["answers"] == ["Caution symbol. Yellow triangle."]
+    asked = fake_existing["describe"][0]
+    assert asked["crop"] == "CROP" and asked["kind"] == "figure"
+    assert asked["opts"]["page"] == (1, PDF_PAGE_COUNT)
+    assert asked["opts"]["collection_context"] == "Tractor manuals"
+
+
+def test_faulty_existing_tags_are_replaced_and_the_reason_recorded(monkeypatch, fake_derivative, fake_pdf_pipeline,
+                                                                   fake_prep, fake_inplace, fake_existing):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+    fake_existing["report"] = FAULTY
+
+    result = accessibility.tag_pdf(ARK)["pdfs"]["document.pdf"]
+
+    assert fake_existing["complete"] is None
+    assert fake_inplace["tag"] is not None  # tagged from scratch
+    assert result["existing_tags"] == {"found": True, "kept": False,
+                                       "problems": ["9 drawing operation(s) are untagged"],
+                                       "figures": 2, "figures_without_alt": 2}
+
+
+def test_untagged_pdf_is_tagged_as_before(monkeypatch, fake_derivative, fake_pdf_pipeline, fake_prep,
+                                          fake_inplace, fake_existing):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+    fake_existing["report"] = UNTAGGED
+
+    result = accessibility.tag_pdf(ARK)["pdfs"]["document.pdf"]
+
+    assert fake_inplace["tag"] is not None
+    assert "existing_tags" not in result
+
+
+def test_kept_tags_that_still_fail_validation_are_replaced(monkeypatch, fake_derivative, fake_pdf_pipeline,
+                                                           fake_prep, fake_inplace, fake_existing):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+    monkeypatch.setattr(pdf_tag, "validate_ua", lambda path, opts={}: (
+        {"compliant": False, "passed_rules": 100, "failed_rules": 2} if path.endswith("-kept.pdf")
+        else {"compliant": True, "passed_rules": 106, "failed_rules": 0}))
+
+    result = accessibility.tag_pdf(ARK, opts={"figures": True})["pdfs"]["document.pdf"]
+
+    assert fake_inplace["tag"] is not None
+    assert result["compliant"] is True
+    assert result["existing_tags"]["kept"] is False
+    assert result["existing_tags"]["problems"] == ["2 PDF/UA rule(s) still fail with the existing tags kept"]
+    assert _written(fake_derivative, "tagged.pdf")["data"] == b"TAGGED"
+
+
+def test_kept_tags_missing_only_alt_text_stay_when_figures_is_off(monkeypatch, fake_derivative, fake_pdf_pipeline,
+                                                                  fake_prep, fake_inplace, fake_existing):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+    fake_existing["left_without_alt"] = 2
+    monkeypatch.setattr(pdf_tag, "validate_ua",
+                        lambda path, opts={}: {"compliant": False, "passed_rules": 105, "failed_rules": 1})
+
+    result = accessibility.tag_pdf(ARK)["pdfs"]["document.pdf"]
+
+    # rebuilding without the figures step would not add alt text either
+    assert fake_inplace["tag"] is None
+    assert result["existing_tags"]["kept"] is True and result["existing_tags"]["figures_without_alt"] == 2
+    assert result["compliant"] is False
+    assert fake_existing["complete"]["opts"]["describe"] is None
+    assert fake_existing["describe"] == []
+
+
+def test_existing_tags_are_replaced_when_fonts_need_embedding(monkeypatch, fake_derivative, fake_pdf_pipeline,
+                                                              fake_prep, fake_inplace, fake_existing):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+    monkeypatch.setattr(pdf_inplace, "unembedded_fonts", lambda path: ["Helvetica"])
+    monkeypatch.setattr(pdf_inplace, "embed_fonts", lambda src, dest, opts={}: True)
+
+    result = accessibility.tag_pdf(ARK)["pdfs"]["document.pdf"]
+
+    assert fake_existing["complete"] is None and fake_inplace["tag"] is not None
+    assert "fonts are not embedded (Helvetica)" in result["existing_tags"]["problems"][0]
+
+
+@pytest.mark.parametrize("mode", ["inplace", "rebuild"])
+def test_naming_a_mode_always_writes_new_tags(monkeypatch, fake_derivative, fake_pdf_pipeline, fake_prep,
+                                              fake_inplace, fake_existing, mode):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+
+    result = accessibility.tag_pdf(ARK, opts={"mode": mode})["pdfs"]["document.pdf"]
+
+    assert fake_existing["inspect"] == [] and fake_existing["complete"] is None
+    assert "existing_tags" not in result
+
+
+def test_a_pdf_with_scan_pages_does_not_keep_its_tags(monkeypatch, fake_derivative, fake_pdf_pipeline, fake_prep,
+                                                      fake_inplace, fake_existing):
+    _stub_lookups(monkeypatch, PDF_ITEM)
+    monkeypatch.setattr(fs, "read", _make_fs_read())
+    monkeypatch.setattr(pdf_inplace, "text_pages", lambda path: [True, False])
+
+    accessibility.tag_pdf(ARK)
+
+    # the OCR layer added to the scan page would sit outside the existing tree
+    assert fake_existing["inspect"] == [] and fake_inplace["tag"] is not None
