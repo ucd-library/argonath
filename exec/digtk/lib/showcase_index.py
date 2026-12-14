@@ -23,7 +23,7 @@ import urllib.parse
 
 import httpx
 
-from digtk.lib import derivative, edtf_dates, items, fs, utils
+from digtk.lib import derivative, edtf_dates, items, fs, showcase_es_admin, utils
 from digtk.lib.config import CONFIG
 from digtk.models.digital_website import (
     audio, captions, collection_record, image, item_record, pdf, pipeline, video, visibility,
@@ -36,6 +36,18 @@ COLLECTION_INDEX = CONFIG["showcase"]["es_collection_index"]
 
 # CaskFS file API path, proxied by the dc-showcase gateway.
 CASK_API_PREFIX = "/cask/api/fs/"
+
+# Highest showcase schema major this ETL builds documents for. Bump it in the
+# same change as ETL output the website needs (new or changed fields), together
+# with a major bump of dc-showcase's models/version.txt. Every written document
+# carries the major of the index it went to as "schemaMajor"; _reindex copies
+# keep their old stamp, so the website can tell copied docs from rebuilt ones.
+MAX_SCHEMA_MAJOR = 1
+
+_VERSIONED_INDEX = re.compile(r"-(\d+)\.(\d+)\.(\d+)$")
+
+# alias -> schema major, resolved once per process
+_schema_majors = {}
 
 # custom digital.ucdavis.edu vocabulary type (dams/services/fin/ucd-lib-client/client/public/lib/
 # utils/client-media/definition.js:25) marking a multi-page/scanned item - triggers
@@ -513,6 +525,44 @@ def _merge_media(gold_node, node):
     gold_node["@type"] = _full_types(node.get("@type"), gold_types)
 
 
+def schema_major(alias):
+    """Schema major of the versioned index an index name or alias resolves to.
+
+    Cached per process. Refuses an index newer than MAX_SCHEMA_MAJOR, so ETL
+    code that predates a major bump can't stamp documents as rebuilt for it.
+
+    :param str alias: Index or alias written to, e.g. 'item-write'.
+    :returns: The major, or None for a legacy unversioned index.
+    :rtype: int|None
+    :raises RuntimeError: If the index is newer than this ETL supports.
+    """
+    if alias not in _schema_majors:
+        targets = showcase_es_admin.get_alias_targets(alias, {"host": ES_HOST}) or [alias]
+        match = _VERSIONED_INDEX.search(targets[0])
+        major = int(match.group(1)) if match else None
+        if major is not None and major > MAX_SCHEMA_MAJOR:
+            raise RuntimeError(
+                f"{alias} -> {targets[0]} is schema major {major}, but this digtk only builds documents for "
+                f"major {MAX_SCHEMA_MAJOR}; deploy the argonath ETL for it first"
+            )
+        _schema_majors[alias] = major
+    return _schema_majors[alias]
+
+
+def stamp(document, alias):
+    """Set a document's "schemaMajor" to the major of the index it's written to.
+
+    :param dict document: ES document, changed in place.
+    :param str alias: Index or alias it's written to.
+    :returns: The document.
+    :rtype: dict
+    """
+    major = schema_major(alias)
+    if major is not None:
+        document["schemaMajor"] = major
+    return document
+
+
 def build_document(ark, opts={}):
     """Builds the ES document for an item from its gold item.jsonld.json:
     every gold node and field, with gold's full URI @ids, plus the fields
@@ -842,7 +892,7 @@ def index_item(ark):
     es_id = document["@id"]
     url = f"{ES_HOST}/{ES_INDEX}/_doc/{urllib.parse.quote(es_id, safe='')}"
 
-    resp = httpx.put(url, json=document)
+    resp = httpx.put(url, json=stamp(document, ES_INDEX))
     _raise_for_es(resp)
 
     pages = index_pages(document)
@@ -918,7 +968,7 @@ def index_items(arks, opts={}):
             failed.append({"ark": ark, "error": str(e)})
 
     actions = [
-        {"op": "index", "index": ES_INDEX, "id": doc["@id"], "doc": doc}
+        {"op": "index", "index": ES_INDEX, "id": doc["@id"], "doc": stamp(doc, ES_INDEX)}
         for doc in documents.values()
     ]
     item_errors = {e["id"]: e["error"] for e in bulk(actions, opts)["errors"]}
@@ -932,7 +982,8 @@ def index_items(arks, opts={}):
         indexed.append(ark)
         for page in build_page_documents(doc):
             page_actions.append({
-                "op": "index", "index": PAGE_SEARCH_INDEX, "id": page["@graph"][0]["@id"], "doc": page,
+                "op": "index", "index": PAGE_SEARCH_INDEX, "id": page["@graph"][0]["@id"],
+                "doc": stamp(page, PAGE_SEARCH_INDEX),
             })
 
     _delete_pages([documents[ark]["@id"] for ark in indexed])
@@ -1110,7 +1161,10 @@ def index_collection(name, opts={}):
     if image:
         root["image"] = image
 
-    resp = httpx.put(f"{ES_HOST}/{COLLECTION_INDEX}/_doc/{urllib.parse.quote(es_id, safe='')}", json=document)
+    resp = httpx.put(
+        f"{ES_HOST}/{COLLECTION_INDEX}/_doc/{urllib.parse.quote(es_id, safe='')}",
+        json=stamp(document, COLLECTION_INDEX),
+    )
     _raise_for_es(resp)
     return {"collection": name, "esId": es_id, "index": COLLECTION_INDEX, "itemCount": count, "status": "indexed"}
 
@@ -1227,6 +1281,9 @@ def index_pages(document):
     pages = build_page_documents(document)
     for page in pages:
         page_id = page["@graph"][0]["@id"]
-        resp = httpx.put(f"{ES_HOST}/{PAGE_SEARCH_INDEX}/_doc/{urllib.parse.quote(page_id, safe='')}", json=page)
+        resp = httpx.put(
+            f"{ES_HOST}/{PAGE_SEARCH_INDEX}/_doc/{urllib.parse.quote(page_id, safe='')}",
+            json=stamp(page, PAGE_SEARCH_INDEX),
+        )
         _raise_for_es(resp)
     return len(pages)

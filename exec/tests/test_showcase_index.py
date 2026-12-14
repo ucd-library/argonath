@@ -14,6 +14,42 @@ ITEM = ItemLocation(
 MANIFEST_PATH = "cask:/silver/g/c/latest/item/public-frontend-derivatives/images/photo.tiff/images/manifest.json"
 
 
+@pytest.fixture(autouse=True)
+def write_aliases(monkeypatch):
+    """Every write alias points at a <model>-1.0.0 index; returns the alias map to change."""
+    aliases = {}
+    monkeypatch.setattr(showcase_index, "_schema_majors", {})
+    monkeypatch.setattr(
+        showcase_index.showcase_es_admin, "get_alias_targets",
+        lambda alias, opts={}: aliases.get(alias, [alias.removesuffix("-write") + "-1.0.0"]),
+    )
+    return aliases
+
+
+def test_stamp_sets_the_write_index_major_once_per_alias(monkeypatch, write_aliases):
+    lookups = []
+    monkeypatch.setattr(
+        showcase_index.showcase_es_admin, "get_alias_targets",
+        lambda alias, opts={}: lookups.append(alias) or ["item-1.2.0"],
+    )
+    assert showcase_index.stamp({}, "item-write") == {"schemaMajor": 1}
+    assert showcase_index.stamp({}, "item-write") == {"schemaMajor": 1}
+    assert lookups == ["item-write"]
+
+
+def test_stamp_leaves_legacy_indexes_unstamped(write_aliases):
+    write_aliases["item-write"] = ["item-1796318256761"]
+    assert showcase_index.stamp({"a": 1}, "item-write") == {"a": 1}
+
+
+def test_stamp_refuses_a_major_this_etl_does_not_build(monkeypatch, write_aliases):
+    write_aliases["item-write"] = ["item-2.0.0"]
+    with pytest.raises(RuntimeError, match="only builds documents for major 1"):
+        showcase_index.stamp({}, "item-write")
+    monkeypatch.setattr(showcase_index, "MAX_SCHEMA_MAJOR", 2)
+    assert showcase_index.stamp({}, "item-write") == {"schemaMajor": 2}
+
+
 @pytest.fixture
 def manifest(monkeypatch):
     """Serve one manifest.json at the image's derivatives path; anything else is missing."""
@@ -794,6 +830,7 @@ def test_index_collection_writes_the_counted_document(monkeypatch, collection_go
     assert url.endswith(f"/{showcase_index.COLLECTION_INDEX}/_doc/{showcase_index.urllib.parse.quote(collection_id, safe='')}")
     assert document["@graph"][0]["itemCount"] == 12
     assert document["@graph"][0]["image"] == {"@id": "/item/a/images/1"}
+    assert document["schemaMajor"] == 1
     assert result == {
         "collection": "c", "esId": collection_id,
         "index": showcase_index.COLLECTION_INDEX, "itemCount": 12, "status": "indexed",
@@ -1049,6 +1086,7 @@ def test_index_items_writes_items_then_replaces_their_pages(monkeypatch, bulk_po
     assert [c["url"].rsplit("/", 1)[-1] for c in calls] == ["_bulk", "_delete_by_query", "_bulk"]
     assert calls[1]["json"] == {"query": {"terms": {"@id": [ITEM_ID]}}}
     assert GOLD_PAGE_ID in calls[2]["content"]
+    assert '"schemaMajor": 1' in calls[0]["content"] and '"schemaMajor": 1' in calls[2]["content"]
     assert result == {"indexed": [ARK], "failed": [], "pages": 1}
 
 

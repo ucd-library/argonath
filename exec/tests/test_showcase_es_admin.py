@@ -60,18 +60,23 @@ def test_get_alias_targets_empty_when_missing():
     assert es.get_alias_targets("item-read", opts) == ["item-1.0.0"]
 
 
-def test_index_and_template_exists():
-    opts = mock({("HEAD", "/item-1.0.0"): (200, None), ("HEAD", "/_index_template/item"): (200, None)})
+def test_index_exists():
+    opts = mock({("HEAD", "/item-1.0.0"): (200, None)})
     assert es.index_exists("item-1.0.0", opts) is True
     assert es.index_exists("item-9.0.0", opts) is False
-    assert es.template_exists("item", opts) is True
-    assert es.template_exists("collection", opts) is False
 
 
-def test_create_index_sends_only_meta():
+def test_create_index_sends_body_with_meta():
     calls = []
-    es.create_index("item-2.0.0", {**mock({("PUT", "/item-2.0.0"): (200, {"acknowledged": True})}, calls), "meta": {"version": "2.0.0"}})
-    assert body_of(calls[0]) == {"mappings": {"_meta": {"version": "2.0.0"}}}
+    body = {"settings": {"analysis": {}}, "mappings": {"properties": {"name": {"type": "text"}}, "_meta": {"version": "1.0.0", "x": 1}}}
+    es.create_index("item-2.0.0", {
+        **mock({("PUT", "/item-2.0.0"): (200, {"acknowledged": True})}, calls), "body": body, "meta": {"version": "2.0.0"},
+    })
+    assert body_of(calls[0]) == {
+        "settings": {"analysis": {}},
+        "mappings": {"properties": {"name": {"type": "text"}}, "_meta": {"version": "2.0.0", "x": 1}},
+    }
+    assert body["mappings"]["_meta"]["version"] == "1.0.0"
 
 
 def test_update_aliases_is_one_call():
@@ -102,6 +107,20 @@ def test_wait_for_task_polls_until_completed(monkeypatch):
     assert task["response"]["created"] == 3
     assert sleeps == [2, 2]
     assert len(polls) == 3
+
+
+def test_count_with_query_and_has_field():
+    calls = []
+    opts = mock({
+        ("POST", "/item-2.0.0/_count"): (200, {"count": 3}),
+        ("GET", "/item-2.0.0/_mapping/field/schemaMajor"): (200, {"item-2.0.0": {"mappings": {"schemaMajor": {}}}}),
+        ("GET", "/item-1.0.0/_mapping/field/schemaMajor"): (200, {"item-1.0.0": {"mappings": {}}}),
+    }, calls)
+    query = {"bool": {"must_not": [{"term": {"schemaMajor": 2}}]}}
+    assert es.count("item-2.0.0", {**opts, "query": query}) == 3
+    assert body_of(calls[0]) == {"query": query}
+    assert es.has_field("item-2.0.0", "schemaMajor", opts) is True
+    assert es.has_field("item-1.0.0", "schemaMajor", opts) is False
 
 
 def test_count_and_refresh():

@@ -26,9 +26,11 @@ Submodule layout (all files live alongside this one in dagster/):
                             (audit reindex/delete changes),
                             gold_dcs_delete_collection_index, gold_dcs_unpublish_collection
                             and gold_dcs_delete_item_index
-  lib/pipeline_es_schema.py — es_schema_create_write_index, es_schema_update_read_index,
-                            es_schema_update_write_index, es_schema_state
-                            and es_schema_delete_indexes: move every showcase ES
+  lib/pipeline_es_schema.py — es_migrate_1_state,
+                            es_migrate_2_create_write_index,
+                            es_migrate_3_check_migrated_docs,
+                            es_migrate_4_update_write_index
+                            and es_migrate_5_delete_indexes: move every showcase ES
                             model to one schema version via `digtk showcase es`
   lib/collection_registry.py — the collection_registry queue/results store, via
                                `digtk state` (see digtk.models.collection_registry)
@@ -71,11 +73,11 @@ from lib.pipeline_index import (
     gold_dcs_apply_cask_changes,
 )
 from lib.pipeline_es_schema import (
-    es_schema_create_write_index,
-    es_schema_update_read_index,
-    es_schema_update_write_index,
-    es_schema_state,
-    es_schema_delete_indexes,
+    es_migrate_1_state,
+    es_migrate_2_create_write_index,
+    es_migrate_3_check_migrated_docs,
+    es_migrate_4_update_write_index,
+    es_migrate_5_delete_indexes,
 )
 
 defs = dg.Definitions(
@@ -96,11 +98,11 @@ defs = dg.Definitions(
         gold_dcs_delete_item_index,
         gold_dcs_apply_cask_changes,
         bronze_preservica_import_collection,
-        es_schema_create_write_index,
-        es_schema_update_read_index,
-        es_schema_update_write_index,
-        es_schema_state,
-        es_schema_delete_indexes,
+        es_migrate_1_state,
+        es_migrate_2_create_write_index,
+        es_migrate_3_check_migrated_docs,
+        es_migrate_4_update_write_index,
+        es_migrate_5_delete_indexes,
     ],
     sensors=[
         bronze_preservica_auto_sync,

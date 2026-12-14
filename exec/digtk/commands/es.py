@@ -14,9 +14,10 @@ Subcommands:
   delete-collection  — delete a collection and all its items
   state              — list indexes with versions, doc counts and aliases
   create-indexes     — create <model>-<version> for every model
-  set-alias          — point every read or write alias at a version, atomically
-  copy               — copy each read index into its write index
-  compare            — fail if any write index has fewer docs than its read index
+  set-alias          — point every write alias at a version, atomically
+  copy               — copy each source index into its write index
+  compare            — fail if any write index has fewer docs than its source index
+  check-migrated     — count docs not yet rebuilt by the ETL for a version's major
   delete-indexes     — delete a version's indexes and/or named indexes
 """
 import json

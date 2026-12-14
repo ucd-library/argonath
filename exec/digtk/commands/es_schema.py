@@ -3,18 +3,19 @@ digtk showcase es (schema commands) — manage the showcase's versioned Elastics
 directly against Elasticsearch (see digtk.models.digital_website.es_schema).
 
 Every model shares one schema version, given on the command line; indexes are
-named <model>-<version>. The website reads <model>-read and digtk writes
-<model>-write. Mappings come from the website's <model> index templates.
+named <model>-<version>. digtk writes <model>-write; the website reads the
+version its ES_SCHEMA_VERSION env names. Settings and mappings come from the
+website's index configs in cask:/gold/<project>/elasticsearch/<version>/.
 
 Subcommands:
-  state           — list indexes with versions, doc counts and aliases
+  state           — list write aliases, then indexes with versions, doc counts and aliases
   create-indexes  — create <model>-<version> for every model
-  set-alias       — point every read or write alias at a version, atomically
-  copy            — copy each read index into its write index
-  compare         — fail if any write index has fewer docs than its read index
+  set-alias       — point every write alias at a version, atomically
+  copy            — copy each source index into its write index
+  compare         — fail if any write index has fewer docs than its source index
+  check-migrated  — count docs not yet rebuilt by the ETL for a version's major
   delete-indexes  — delete a version's indexes and/or named legacy indexes
 """
-from enum import Enum
 from typing import Annotated, List, Optional
 
 import typer
@@ -26,17 +27,29 @@ from digtk.models.digital_website import es_schema
 _ERRORS = (RuntimeError, ValueError)
 
 SchemaVersionOption = Annotated[str, typer.Option("--schema-version", "-s", help="Schema version, e.g. 1.2.0.")]
+SourceVersionOption = Annotated[Optional[str], typer.Option(
+    "--source-version", help="Copy/compare from every model's <model>-<version>, e.g. the previous write version.",
+)]
+# Legacy indexes from before schema versioning
+SourceIndexOption = Annotated[Optional[List[str]], typer.Option(
+    "--source-index", help="A model's source index by name, e.g. item-1796318256761; repeatable.",
+)]
 
 
-class AliasType(str, Enum):
-    """Which alias set-alias switches."""
-    read = "read"
-    write = "write"
+def _source_opts(source_version, source_index):
+    """Build es_schema.sources() opts from the CLI options.
+
+    :param str source_version: --source-version.
+    :param list source_index: --source-index values.
+    :returns: {source_version, source_indexes}
+    :rtype: dict
+    """
+    return {"source_version": source_version, "source_indexes": source_index or []}
 
 
 @app.command()
 def state():
-    """Show where every model's read and write alias points, then every index
+    """Show where every model's write alias points, then every index
     with its schema version, doc count and aliases."""
     try:
         result = es_schema.state()
@@ -53,9 +66,9 @@ def create_indexes(
     schema_version: SchemaVersionOption,
     force: Annotated[bool, typer.Option("--force", help="Skip the safety checks.")] = False,
 ):
-    """Create <model>-<version> for every model from the website's index templates.
-    Refused, unless --force, when a migration wasn't promoted, versions are mixed,
-    the version isn't newer or the indexes already exist."""
+    """Create <model>-<version> for every model from the website's index configs in CaskFS.
+    Refused, unless --force, when versions are mixed, the version isn't newer
+    or the indexes already exist."""
     try:
         result = es_schema.create_indexes(schema_version, {"force": force})
         for i in result["indexes"]:
@@ -66,13 +79,10 @@ def create_indexes(
 
 
 @app.command("set-alias")
-def set_alias(
-    type: Annotated[AliasType, typer.Argument(help="Alias to switch: read or write.")],
-    schema_version: SchemaVersionOption,
-):
-    """Point every model's read or write alias at <model>-<version> in one atomic call."""
+def set_alias(schema_version: SchemaVersionOption):
+    """Point every model's write alias at <model>-<version> in one atomic call."""
     try:
-        result = es_schema.set_aliases(type.value, schema_version)
+        result = es_schema.set_write_aliases(schema_version)
         for a in result["aliases"]:
             utils.log(f"{a['alias']} -> {a['index']}")
         utils.result({"status": "success", **result})
@@ -82,13 +92,18 @@ def set_alias(
 
 @app.command()
 def copy(
+    source_version: SourceVersionOption = None,
+    source_index: SourceIndexOption = None,
     wait: Annotated[bool, typer.Option("--wait", help="Wait for the copies to finish.")] = False,
     poll_interval: Annotated[float, typer.Option("--poll-interval", help="Seconds between polls with --wait.")] = 10.0,
 ):
-    """Copy each model's read index into its write index with _reindex. Docs
+    """Copy each model's source index into its write index with _reindex. Docs
     already in the write index are never overwritten."""
     try:
-        result = es_schema.copy({"wait": wait, "poll_interval": poll_interval, "on_poll": _log_copy_progress})
+        result = es_schema.copy({
+            **_source_opts(source_version, source_index),
+            "wait": wait, "poll_interval": poll_interval, "on_poll": _log_copy_progress,
+        })
         if wait:
             failed = [c for c in result["copies"] if c.get("error")]
             if failed:
@@ -110,15 +125,37 @@ def _log_copy_progress(task):
 
 
 @app.command()
-def compare():
-    """Compare doc counts; fails if any write index has fewer docs than its read index."""
+def compare(source_version: SourceVersionOption = None, source_index: SourceIndexOption = None):
+    """Compare doc counts; fails if any write index has fewer docs than its source index."""
     try:
-        result = es_schema.compare()
+        result = es_schema.compare(_source_opts(source_version, source_index))
         lines = [f"{c['source']}: {c['sourceCount']}, {c['dest']}: {c['destCount']}" for c in result["counts"]]
         if not result["ok"]:
             utils.error("write indexes have fewer docs: " + "; ".join(lines))
         for line in lines:
             utils.log(line)
+        utils.result({"status": "success", **result})
+    except _ERRORS as e:
+        utils.error(str(e))
+
+
+@app.command("check-migrated")
+def check_migrated(
+    schema_version: SchemaVersionOption,
+    fail: Annotated[bool, typer.Option("--fail", help="Exit with an error if any doc is stale.")] = False,
+):
+    """Count each model's docs whose schemaMajor stamp isn't the version's major,
+    e.g. copies still waiting for gold_dcs_reindex_collection after a major bump."""
+    try:
+        result = es_schema.check_migrated(schema_version)
+        for m in result["models"]:
+            utils.log(f"{m['index']}: {m['stale']} of {m['total']} docs stale")
+        for model in result["skipped"]:
+            utils.log(f"{model}: skipped, its index doesn't map schemaMajor")
+        if result["missing"]:
+            utils.log(f"missing: {', '.join(result['missing'])}")
+        if fail and not result["ok"]:
+            utils.error(f"schema {schema_version} has stale docs or missing indexes; reindex every collection")
         utils.result({"status": "success", **result})
     except _ERRORS as e:
         utils.error(str(e))
@@ -137,7 +174,8 @@ def delete_indexes(
 ):
     """Delete a schema version's indexes and/or named indexes. --index is for
     legacy <model>-<timestamp> indexes from before schema versioning, which
-    --schema-version can't reach. Refused for any index an alias still points at."""
+    --schema-version can't reach. Refused for any index an alias still points at;
+    check the website's ES_SCHEMA_VERSION has moved off it first."""
     try:
         if not yes:
             raise ValueError("pass --yes to delete indexes")

@@ -17,15 +17,16 @@ def invoke(*args):
 
 
 def test_state_returns_webapp_result(monkeypatch):
-    state = {"indexes": [{"index": "item-1.0.0", "version": "1.0.0", "docs": 3, "aliases": ["item-read"]}], "aliases": {}}
+    state = {"indexes": [{"index": "item-1.0.0", "version": "1.0.0", "docs": 3, "aliases": ["item-write"]}], "aliases": {}}
+    report = ["Write aliases:", "  item  write -> item-1.0.0"]
     monkeypatch.setattr(es_schema, "state", lambda opts={}: state)
-    monkeypatch.setattr(es_schema, "state_report", lambda result, opts={}: ["Aliases:", "  item  read -> item-1.0.0"])
+    monkeypatch.setattr(es_schema, "state_report", lambda result, opts={}: report)
 
     result = invoke("state")
 
     assert result.exit_code == 0
-    assert "  item  read -> item-1.0.0" in result.output
-    assert last_json_line(result.output) == {"status": "success", **state, "report": ["Aliases:", "  item  read -> item-1.0.0"]}
+    assert "  item  write -> item-1.0.0" in result.output
+    assert last_json_line(result.output) == {"status": "success", **state, "report": report}
 
 
 def test_create_indexes_passes_options(monkeypatch):
@@ -61,20 +62,15 @@ def test_create_indexes_requires_schema_version():
 
 def test_set_alias(monkeypatch):
     seen = []
-    monkeypatch.setattr(es_schema, "set_aliases", lambda type, version, opts={}: seen.append((type, version)) or {
-        "type": type, "version": version, "changed": True,
+    monkeypatch.setattr(es_schema, "set_write_aliases", lambda version, opts={}: seen.append(version) or {
+        "version": version, "changed": True,
         "aliases": [{"alias": "item-write", "index": "item-1.1.0", "previous": ["item-1.0.0"]}],
     })
 
-    result = invoke("set-alias", "write", "--schema-version", "1.1.0")
+    result = invoke("set-alias", "--schema-version", "1.1.0")
 
     assert result.exit_code == 0
-    assert seen == [("write", "1.1.0")]
-
-
-def test_set_alias_rejects_unknown_type():
-    result = invoke("set-alias", "both", "--schema-version", "1.1.0")
-    assert result.exit_code != 0
+    assert seen == ["1.1.0"]
 
 
 def test_copy_without_wait_returns_tasks(monkeypatch):
@@ -92,14 +88,14 @@ def test_copy_wait_passes_options(monkeypatch):
     done = {"completed": True, "copies": [{"source": "item-1.0.0", "dest": "item-1.1.0", "created": 5, "versionConflicts": 0, "error": None}]}
 
     def fake(opts={}):
-        seen.update(wait=opts["wait"], poll_interval=opts["poll_interval"])
+        seen.update({k: opts[k] for k in ("wait", "poll_interval", "source_version", "source_indexes")})
         return done
     monkeypatch.setattr(es_schema, "copy", fake)
 
-    result = invoke("copy", "--wait", "--poll-interval", "3")
+    result = invoke("copy", "--source-version", "1.0.0", "--source-index", "item-123", "--wait", "--poll-interval", "3")
 
     assert result.exit_code == 0
-    assert seen == {"wait": True, "poll_interval": 3.0}
+    assert seen == {"wait": True, "poll_interval": 3.0, "source_version": "1.0.0", "source_indexes": ["item-123"]}
     assert last_json_line(result.output)["copies"][0]["created"] == 5
 
 
@@ -128,9 +124,12 @@ def test_compare_fails_when_counts_short(monkeypatch):
 
 def test_compare_ok(monkeypatch):
     counts = [{"source": "item-1.0.0", "dest": "item-1.1.0", "sourceCount": 5, "destCount": 5, "ok": True}]
-    monkeypatch.setattr(es_schema, "compare", lambda opts={}: {"ok": True, "counts": counts})
+    seen = {}
+    monkeypatch.setattr(es_schema, "compare", lambda opts={}: seen.update(opts) or {"ok": True, "counts": counts})
 
-    result = invoke("compare")
+    result = invoke("compare", "--source-version", "1.0.0")
+
+    assert seen == {"source_version": "1.0.0", "source_indexes": []}
 
     assert result.exit_code == 0
     assert last_json_line(result.output)["counts"] == counts

@@ -149,26 +149,21 @@ def index_exists(index, opts={}):
     return _request("HEAD", f"/{_quote(index)}", {**opts, "ok": (404,)}).status_code == 200
 
 
-def template_exists(name, opts={}):
-    """Whether a composable index template exists.
-
-    :param str name: Template name.
-    :param dict opts: _request() opts.
-    :rtype: bool
-    """
-    return _request("HEAD", f"/_index_template/{_quote(name)}", {**opts, "ok": (404,)}).status_code == 200
-
-
 def create_index(index, opts={}):
-    """Create an index; matching index templates supply its settings and mappings.
+    """Create an index with the given settings and mappings.
 
     :param str index: Index name.
-    :param dict opts: 'meta' (dict stored as mappings._meta), plus _request() opts.
+    :param dict opts: 'body' ({settings, mappings}), 'meta' (dict merged into
+        mappings._meta), plus _request() opts.
     :returns: ES response body.
     :rtype: dict
     """
-    body = {"mappings": {"_meta": opts["meta"]}} if opts.get("meta") else None
-    return _request("PUT", f"/{_quote(index)}", {**opts, "json": body}).json()
+    body = dict(opts.get("body") or {})
+    if opts.get("meta"):
+        mappings = dict(body.get("mappings") or {})
+        mappings["_meta"] = {**(mappings.get("_meta") or {}), **opts["meta"]}
+        body["mappings"] = mappings
+    return _request("PUT", f"/{_quote(index)}", {**opts, "json": body or None}).json()
 
 
 def update_aliases(actions, opts={}):
@@ -243,13 +238,27 @@ def refresh(index, opts={}):
 
 
 def count(index, opts={}):
-    """Number of docs in an index or alias.
+    """Number of docs in an index or alias, optionally matching a query.
 
     :param str index: Index or alias name.
-    :param dict opts: _request() opts.
+    :param dict opts: 'query' (ES query dict), plus _request() opts.
     :rtype: int
     """
+    if opts.get("query"):
+        return _request("POST", f"/{_quote(index)}/_count", {**opts, "json": {"query": opts["query"]}}).json()["count"]
     return _request("GET", f"/{_quote(index)}/_count", opts).json()["count"]
+
+
+def has_field(index, field, opts={}):
+    """Whether an index's mapping defines a field.
+
+    :param str index: Index name.
+    :param str field: Field path, e.g. 'schemaMajor'.
+    :param dict opts: _request() opts.
+    :rtype: bool
+    """
+    body = _request("GET", f"/{_quote(index)}/_mapping/field/{_quote(field)}", opts).json()
+    return any(field in (m.get("mappings") or {}) for m in body.values())
 
 
 def delete_index(index, opts={}):

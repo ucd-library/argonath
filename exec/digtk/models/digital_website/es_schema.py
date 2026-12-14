@@ -2,15 +2,21 @@
 Versioned Elasticsearch indexes for the showcase website.
 
 Every showcase ES model (CONFIG["showcase"]["es_schema_models"]) moves to a new
-schema version together. Indexes are named <model>-<version>; the website reads
-<model>-read and digtk writes <model>-write. The website owns the mappings: it
-registers a <model> index template for <model>-*, so creating an index by name
-picks them up. The version is chosen by the caller, e.g. a dagster job's config.
+schema version together. Indexes are named <model>-<version>; digtk writes
+<model>-write, and the website reads the <model>-<version> its ES_SCHEMA_VERSION
+env names. The website owns the mappings: its init copies each model's index
+config to cask:/gold/<project>/elasticsearch/<version>/<model>.json, and
+create_indexes() builds the new indexes from those files.
 """
+import json
 import re
 
+from digtk.lib import fs, showcase_index
 from digtk.lib import showcase_es_admin as es
 from digtk.lib.config import CONFIG
+
+# Per-doc stamp digtk.lib.showcase_index writes.
+STAMP_FIELD = "schemaMajor"
 
 _VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
@@ -51,6 +57,74 @@ def index_name(model, version):
     return f"{model}-{version}"
 
 
+def schema_dir(version, opts={}):
+    """CaskFS folder holding a schema version's index configs.
+
+    :param str version: Schema version.
+    :param dict opts: 'project' (gold project, default CONFIG["showcase"]["gold_project"]).
+    :returns: e.g. 'cask:/gold/digital-dev/elasticsearch/2.0.0'.
+    :rtype: str
+    """
+    project = opts.get("project") or CONFIG["showcase"]["gold_project"]
+    return f"cask:/gold/{project}/elasticsearch/{version}"
+
+
+def load_index_configs(version, opts={}):
+    """Read every model's index config (settings and mappings) for a version from CaskFS.
+
+    :param str version: Schema version.
+    :param dict opts: schema_dir() and models() opts.
+    :returns: {model: {settings, mappings}}
+    :rtype: dict
+    :raises RuntimeError: If a file is missing, isn't JSON, or names another version.
+    """
+    folder = schema_dir(version, opts)
+    configs, missing = {}, []
+    for model in models(opts):
+        path = f"{folder}/{model}.json"
+        try:
+            body = json.loads(fs.read(path))
+        except FileNotFoundError:
+            missing.append(path)
+            continue
+        except ValueError as e:
+            raise RuntimeError(f"{path} isn't valid JSON: {e}") from e
+        meta_version = ((body.get("mappings") or {}).get("_meta") or {}).get("version")
+        if meta_version and meta_version != version:
+            raise RuntimeError(f"{path} is schema {meta_version}, not {version}")
+        configs[model] = body
+    if missing:
+        raise RuntimeError(
+            f"no index config at {', '.join(missing)}; deploy the showcase website with "
+            f"models/version.txt at {version} and run its init (bin/init-cask.js)"
+        )
+    return configs
+
+
+def sources(opts={}):
+    """Copy/compare source index per model, from a version and/or named indexes.
+
+    :param dict opts: 'source_version' (str), 'source_indexes' (list, e.g. legacy
+        item-1796318256761), plus models() opts.
+    :returns: {model: index}
+    :rtype: dict
+    :raises ValueError: If nothing is given, or an index matches no model.
+    """
+    names = models(opts)
+    out = {}
+    if opts.get("source_version"):
+        parse_version(opts["source_version"])
+        out = {m: index_name(m, opts["source_version"]) for m in names}
+    for index in opts.get("source_indexes") or []:
+        matches = [m for m in names if index.startswith(f"{m}-")]
+        if not matches:
+            raise ValueError(f"'{index}' doesn't belong to any of {', '.join(names)}")
+        out[max(matches, key=len)] = index
+    if not out:
+        raise ValueError("a source version or source indexes are required")
+    return out
+
+
 def state(opts={}):
     """Indexes and aliases belonging to the showcase models.
 
@@ -71,7 +145,7 @@ def state(opts={}):
 
 
 def state_report(state_result, opts={}):
-    """Format state() as text: where each alias points, then every index.
+    """Format state() as text: where each write alias points, then every index.
 
     Tolerates broken states (missing or split aliases) so it can show them.
 
@@ -88,29 +162,21 @@ def state_report(state_result, opts={}):
 
     alias_rows = []
     for model in models(opts):
-        targets = {k: state_result["aliases"].get(f"{model}-{k}", []) for k in ("read", "write")}
-        if not targets["read"] or not targets["write"]:
+        targets = state_result["aliases"].get(f"{model}-write", [])
+        if not targets:
             status = "missing alias"
-        elif len(targets["read"]) > 1 or len(targets["write"]) > 1:
+        elif len(targets) > 1:
             status = "split alias"
-        elif targets["read"] != targets["write"]:
-            status = "migrating"
         else:
-            status = "in sync"
-        for kind in ("read", "write"):
-            alias_rows.append([
-                model if kind == "read" else "",
-                f"{kind} ->",
-                ", ".join(describe(t) for t in targets[kind]) or "(none)",
-                status if kind == "read" else "",
-            ])
+            status = ""
+        alias_rows.append([model, "write ->", ", ".join(describe(t) for t in targets) or "(none)", status])
 
     index_rows = [["INDEX", "VERSION", "DOCS", "HEALTH", "ALIASES"]] + [
         [i["index"], i["version"] or "-", str(i["docs"]), i.get("health") or "-", ", ".join(i["aliases"]) or "(none)"]
         for i in state_result["indexes"]
     ]
 
-    lines = ["Aliases:"] + ["  " + line for line in _columns(alias_rows)]
+    lines = ["Write aliases:"] + ["  " + line for line in _columns(alias_rows)]
     lines += ["", f"Indexes ({len(state_result['indexes'])}):"] + ["  " + line for line in _columns(index_rows)]
     return lines
 
@@ -129,61 +195,56 @@ def _columns(rows):
 
 
 def model_states(opts={}):
-    """Each model's read and write alias targets and their versions.
+    """Each model's write alias target and its version.
 
     :param dict opts: models() and showcase_es_admin opts.
-    :returns: [{model, read, write, read_version, write_version}]; read/write are
-        None when the alias is missing.
+    :returns: [{model, write, write_version}]; write is None when the alias is missing.
     :rtype: list
-    :raises RuntimeError: If an alias points at more than one index.
+    :raises RuntimeError: If a write alias points at more than one index.
     """
     full = es.get_state(opts)
     versions = {i["index"]: i["version"] for i in full["indexes"]}
     out = []
     for model in models(opts):
-        entry = {"model": model}
-        for kind in ("read", "write"):
-            targets = full["aliases"].get(f"{model}-{kind}", [])
-            if len(targets) > 1:
-                raise RuntimeError(f"{model}-{kind} points at {len(targets)} indexes ({', '.join(targets)}); fix it by hand")
-            entry[kind] = targets[0] if targets else None
-            entry[f"{kind}_version"] = versions.get(entry[kind]) if entry[kind] else None
-        out.append(entry)
+        targets = full["aliases"].get(f"{model}-write", [])
+        if len(targets) > 1:
+            raise RuntimeError(f"{model}-write points at {len(targets)} indexes ({', '.join(targets)}); fix it by hand")
+        write = targets[0] if targets else None
+        out.append({"model": model, "write": write, "write_version": versions.get(write) if write else None})
     return out
 
 
 def create_indexes(version, opts={}):
-    """Create <model>-<version> for every model from the website's index templates.
+    """Create <model>-<version> for every model from the version's index configs in CaskFS.
 
-    Refused, unless opts['force'], when a migration wasn't promoted (read and
-    write differ), current versions are mixed, the version isn't newer, or an
-    index already exists. Always refused when a template is missing or an
+    Refused, unless opts['force'], when current versions are mixed, the version
+    isn't newer, or an index already exists. Always refused when the major is
+    above showcase_index.MAX_SCHEMA_MAJOR, a config file is missing or an
     existing index has aliases.
 
     :param str version: New schema version, x.y.z.
-    :param dict opts: 'force', plus models() and showcase_es_admin opts.
+    :param dict opts: 'force', plus load_index_configs(), models() and showcase_es_admin opts.
     :returns: {version, indexes: [{model, index, previousWriteIndex, recreated}]}
     :rtype: dict
     :raises RuntimeError: When refused.
     :raises ValueError: On a bad version.
     """
-    parse_version(version)
-    names = models(opts)
-
-    no_template = [m for m in names if not es.template_exists(m, opts)]
-    if no_template:
+    major = parse_version(version)[0]
+    if major > showcase_index.MAX_SCHEMA_MAJOR:
         raise RuntimeError(
-            f"no index template for {', '.join(no_template)}; deploy the showcase website so its init registers them"
+            f"schema {version} is major {major}, but this digtk's ETL only builds documents for major "
+            f"{showcase_index.MAX_SCHEMA_MAJOR}; deploy the argonath ETL change (MAX_SCHEMA_MAJOR) first"
         )
-
     states = model_states(opts)
-    missing = [s["model"] for s in states if not s["read"] or not s["write"]]
+    missing = [s["model"] for s in states if not s["write"]]
     if missing:
-        raise RuntimeError(f"missing read/write aliases for {', '.join(missing)}; run the showcase website's init first")
+        raise RuntimeError(f"missing write aliases for {', '.join(missing)}; run the showcase website's init first")
 
     if not opts.get("force"):
         _check_can_migrate(version, states, opts)
 
+    # read every config before creating anything
+    configs = load_index_configs(version, opts)
     indexes = []
     for s in states:
         index = index_name(s["model"], version)
@@ -193,7 +254,7 @@ def create_indexes(version, opts={}):
                 raise RuntimeError(f"refusing to recreate '{index}': an alias points at it")
             es.delete_index(index, opts)
             recreated = True
-        es.create_index(index, {**opts, "meta": {"version": version}})
+        es.create_index(index, {**opts, "body": configs[s["model"]], "meta": {"version": version}})
         indexes.append({"model": s["model"], "index": index, "previousWriteIndex": s["write"], "recreated": recreated})
     return {"version": version, "indexes": indexes}
 
@@ -206,11 +267,6 @@ def _check_can_migrate(version, states, opts):
     :param dict opts: showcase_es_admin opts.
     :raises RuntimeError: When a check fails.
     """
-    unpromoted = [s for s in states if s["read"] != s["write"]]
-    if unpromoted:
-        detail = ", ".join(f"{s['model']} ({s['read']} / {s['write']})" for s in unpromoted)
-        raise RuntimeError(f"read and write point at different indexes for {detail}; promote or roll back the last migration, or force")
-
     current = sorted({s["write_version"] or "unversioned" for s in states})
     if len(current) > 1:
         raise RuntimeError(f"indexes are on mixed schema versions ({', '.join(current)}); force to migrate them together")
@@ -222,19 +278,16 @@ def _check_can_migrate(version, states, opts):
         raise RuntimeError(f"{', '.join(existing)} already exist; force to recreate them")
 
 
-def set_aliases(type, version, opts={}):
-    """Point every model's read or write alias at <model>-<version> in one atomic call.
+def set_write_aliases(version, opts={}):
+    """Point every model's write alias at <model>-<version> in one atomic call.
 
-    :param str type: 'read' or 'write'.
     :param str version: Schema version.
     :param dict opts: models() and showcase_es_admin opts.
-    :returns: {type, version, changed, aliases: [{alias, index, previous}]}
+    :returns: {version, changed, aliases: [{alias, index, previous}]}
     :rtype: dict
-    :raises ValueError: On a bad type or version.
+    :raises ValueError: On a bad version.
     :raises RuntimeError: If a target index is missing.
     """
-    if type not in ("read", "write"):
-        raise ValueError(f"alias type must be read or write, got '{type}'")
     parse_version(version)
 
     names = models(opts)
@@ -245,7 +298,7 @@ def set_aliases(type, version, opts={}):
     actions = []
     aliases = []
     for model in names:
-        alias = f"{model}-{type}"
+        alias = f"{model}-write"
         index = index_name(model, version)
         previous = es.get_alias_targets(alias, opts)
         aliases.append({"alias": alias, "index": index, "previous": previous})
@@ -256,30 +309,32 @@ def set_aliases(type, version, opts={}):
 
     if actions:
         es.update_aliases(actions, opts)
-    return {"type": type, "version": version, "changed": bool(actions), "aliases": aliases}
+    return {"version": version, "changed": bool(actions), "aliases": aliases}
 
 
 def copy(opts={}):
-    """Copy each model's read index into its write index with _reindex.
+    """Copy each model's source index into its write index with _reindex.
 
     Docs already in the write index (written since the alias switch) are kept.
 
-    :param dict opts: 'wait', 'poll_interval', 'on_poll', 'sleep', plus models()
-        and showcase_es_admin opts.
+    :param dict opts: sources() opts, 'wait', 'poll_interval', 'on_poll', 'sleep',
+        plus models() and showcase_es_admin opts.
     :returns: {completed, copies: [{model, source, dest, task, ...}]}; with wait,
         each copy also has created, versionConflicts, failures and error.
     :rtype: dict
-    :raises RuntimeError: If a model's read and write are the same index.
+    :raises RuntimeError: If a model's source is its write index.
     """
-    states = model_states(opts)
-    same = [s["model"] for s in states if s["read"] == s["write"]]
+    source_for = sources(opts)
+    states = [s for s in model_states(opts) if s["model"] in source_for]
+    same = [s["model"] for s in states if source_for[s["model"]] == s["write"]]
     if same:
         raise RuntimeError(
-            f"read and write are the same index for {', '.join(same)}; run create-indexes and set-alias write first"
+            f"source and write are the same index for {', '.join(same)}; run create-indexes and set-alias first"
         )
 
     copies = [
-        {"model": s["model"], "source": s["read"], "dest": s["write"], "task": es.start_reindex(s["read"], s["write"], opts)}
+        {"model": s["model"], "source": source_for[s["model"]], "dest": s["write"],
+         "task": es.start_reindex(source_for[s["model"]], s["write"], opts)}
         for s in states
     ]
     if not opts.get("wait"):
@@ -302,25 +357,64 @@ def copy(opts={}):
 
 
 def compare(opts={}):
-    """Compare doc counts between each model's read and write index.
+    """Compare doc counts between each model's source index and its write index.
 
-    :param dict opts: models() and showcase_es_admin opts.
+    :param dict opts: sources() opts, plus models() and showcase_es_admin opts.
     :returns: {ok, counts: [{model, source, dest, sourceCount, destCount, ok}]}
     :rtype: dict
     """
+    source_for = sources(opts)
     counts = []
     for s in model_states(opts):
-        source_count = es.count(s["read"], opts) if s["read"] else 0
+        source = source_for.get(s["model"])
+        if not source:
+            continue
+        source_count = es.count(source, opts)
         dest_count = es.count(s["write"], opts) if s["write"] else 0
         counts.append({
-            "model": s["model"], "source": s["read"], "dest": s["write"],
+            "model": s["model"], "source": source, "dest": s["write"],
             "sourceCount": source_count, "destCount": dest_count, "ok": dest_count >= source_count,
         })
     return {"ok": all(c["ok"] for c in counts), "counts": counts}
 
 
+def check_migrated(version, opts={}):
+    """Count docs per model not yet rebuilt by the ETL for a version's major.
+
+    A doc is stale when its schemaMajor stamp is missing or another major, e.g.
+    _reindex copies after a major bump. Models whose index doesn't map the stamp
+    (ones digtk doesn't write) are skipped.
+
+    :param str version: Schema version whose indexes to check.
+    :param dict opts: models() and showcase_es_admin opts.
+    :returns: {version, major, ok, models: [{model, index, total, stale}], skipped: [model], missing: [index]}
+    :rtype: dict
+    :raises ValueError: On a bad version.
+    """
+    major = parse_version(version)[0]
+    query = {"bool": {"must_not": [{"term": {STAMP_FIELD: major}}]}}
+    out = {"version": version, "major": major, "models": [], "skipped": [], "missing": []}
+    for model in models(opts):
+        index = index_name(model, version)
+        if not es.index_exists(index, opts):
+            out["missing"].append(index)
+        elif not es.has_field(index, STAMP_FIELD, opts):
+            out["skipped"].append(model)
+        else:
+            es.refresh(index, opts)
+            out["models"].append({
+                "model": model, "index": index,
+                "total": es.count(index, opts), "stale": es.count(index, {**opts, "query": query}),
+            })
+    out["ok"] = not out["missing"] and all(m["stale"] == 0 for m in out["models"])
+    return out
+
+
 def delete_indexes(opts={}):
     """Delete one version's indexes and/or named indexes, refusing aliased ones.
+
+    The website reads an unaliased index (its ES_SCHEMA_VERSION), so callers must
+    make sure it has moved off the version first.
 
     :param dict opts: 'schema_version', 'indexes' (list), plus models() and
         showcase_es_admin opts.
