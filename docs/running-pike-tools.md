@@ -86,13 +86,13 @@ full stack yourself instead, see [Local dev environment](#local-dev-environment)
      uv run digtk workspace run cask:/workspace/$USER/<caskfsFolderName> --steps ocr,alt-text,tag-pdf --tables
      ```
 
-   - **Through local Dagster**, the same way as on the VM. Turn on
-     `workspace_partition_sync` under **Automation → Sensors** first. The full
+   - **Through local Dagster**, the same way as on the VM. Make sure
+     `workspace_partition_sync` is running under **Automation → Sensors**. The full
      list of steps and options is in
      [Quick start: argonath VM](#quick-start-argonath-vm), step 3.
 
      ```bash
-     node ../ops/bin/argonath.js workspace run cask:/workspace/$USER/<caskfsFolderName> --steps all,vision,reuse-ocr,embed-fonts,validate --wait
+     node ../ops/bin/argonath.js workspace run cask:/workspace/$USER/<caskfsFolderName> --steps all --wait
      ```
 
 6. **Export the outputs:**
@@ -137,18 +137,20 @@ more detail, see [Launching from your laptop](#launching-from-your-laptop).
    uv run digtk workspace add ../../workspace/<sourceFolderName> --folder <caskfsFolderName> --user <casId>
    ```
 
-3. **Launch the run.** The usual run leaves out `strict`, `skip-existing` and
-   `ocr-text-pages`, which you won't always want on. Add `skip-existing` to resume a
-   run that stopped partway.
+3. **Launch the run.** The usual run leaves out `strict`, `correct`, `skip-existing`
+   and `ocr-text-pages`, which you won't always want on. Add `skip-existing` to resume
+   a run that stopped partway.
 
    ```bash
-   node ../ops/bin/argonath.js workspace run cask:/workspace/<casId>/<caskfsFolderName> \
-     --steps split-detect,split-apply,ocr,ocr-correct,alt-text,figures,pdf-build,tag-pdf,vision,reuse-ocr,embed-fonts,validate,want-description,want-long,tables,paragraphs,correct \
-     --wait
+   node ../ops/bin/argonath.js workspace run cask:/workspace/<casId>/<caskfsFolderName> --steps all --wait
    ```
 
+   `all` is every processing step plus the options an accessible result always needs:
+   `vision`, `reuse-ocr`, `embed-fonts`, `validate`, `want-description`, `want-long`,
+   `tables` and `paragraphs`. Add others after it, e.g. `--steps all,correct`.
+
    **Every step and option.** Remove any step or `--set` you don't need.
-   `--steps all` covers only the eight processing steps, not the on/off options.
+   `--steps all` leaves out `strict`, `correct`, `skip-existing` and `ocr-text-pages`.
 
    ```bash
    node ../ops/bin/argonath.js workspace run cask:/workspace/<casId>/<caskfsFolderName> \
@@ -322,7 +324,16 @@ every page and writes alt text for each one.
 - **Cost:** one Samwise call per page to find the figures, then one per informative
   figure to describe it.
 - **Long descriptions:** charts, diagrams and maps also get a long description, since
-  WCAG wants their information available, not just their existence.
+  WCAG wants their information available, not just their existence. So does any other
+  figure with labeled parts, callouts or form fields that its alt text can't hold.
+- **Writing rules:** the prompts carry the library's
+  [Alt Text Writing Guide](https://staff.library.ucdavis.edu/how-do-i/create/accessibility/alt-text/):
+  its principles plus its advice for the kind of image (a chart gets "state the key
+  finding", a diagram "name the labeled parts"). The rules live in one place,
+  `GUIDE_PRINCIPLES` and `GUIDE_BY_TYPE` in `digtk/models/alt_utils.py`; update them
+  there when the guide changes. Page-level alt text (`alt-text`) uses the same rules.
+- **Small illustrations:** each small picture beside the paragraph it illustrates (a
+  step, a hand signal, a part) is its own figure, described in terms of that text.
 - **Outputs:** per page, `figures.json` and a crop of each figure, under
   `accessibility/<file>/<page>/` (or `accessibility/<file>/` for an image). Each source
   file also gets `accessibility/<file>/figure-review.csv`, one row per figure.
@@ -344,6 +355,8 @@ then on.
 - **Text inside:** axis labels and other text inside the box stay searchable and are
   read as part of the figure.
 - **Reading order:** the figure is read where it sits on the page.
+- **Several figures in one image:** when the PDF places a sheet of illustrations as a
+  single picture, each figure is tagged with its own part of it.
 - **Pages not yet run** through `figures` are detected at tagging time. They won't get
   `--collection-context` then, so run `figures` first for collections that need it.
 - **Box placement on rebuilt pages:** boxes are found on the unrotated page render. A
@@ -380,10 +393,12 @@ digtk accessibility build-pdf ./scans/letters-1 --geometry qwen
 `tag-pdf --mode` picks how a PDF is tagged:
 
 - **`auto` (default):** in place when any page has real, extractable text; rebuilt
-  when every page is a scan. Scanned PDFs behave as before.
+  when every page is a scan. Scanned PDFs behave as before. A PDF that is already
+  tagged keeps its tags when they are sound (see
+  [PDFs that are already tagged](#pdfs-that-are-already-tagged)).
 - **`inplace`:** every page is kept exactly as produced: fonts, vector art, non-Latin
-  text, links. The structure is added on top. Pages with no text (scans wrapped in
-  the PDF) get an invisible OCR text layer.
+  text, links. The structure is added on top, replacing any existing tags. Pages with
+  no text (scans wrapped in the PDF) get an invisible OCR text layer.
 - **`rebuild`:** every page is rendered to an image and rebuilt with an OCR text
   layer, as `tag-pdf` always did before.
 
@@ -416,6 +431,38 @@ digtk accessibility tag-pdf ark:/424242/d3gq6r65h --tables
 ```bash
 digtk accessibility tag-pdf ark:/424242/d3gq6r65h --mode rebuild
 ```
+
+### PDFs that are already tagged
+
+PDFs exported from Word or InDesign, printed from a browser, or remediated before
+arrive with tags. In `auto` mode `tag-pdf` inspects those tags first and writes the
+verdict to the log and to `existing_tags` in the result.
+
+- **Sound tags are kept.** The structure is left as it is, and only what it lacks is
+  added: alt text for figures that have none, the document language and title, the
+  PDF/UA marker and tab order. Existing alt text is never overwritten. No layout pass
+  runs, so this is also much faster.
+- **Faulty tags are replaced**, as before, and `existing_tags.problems` says why. The
+  faults that count:
+  - content that is neither tagged nor marked as an artifact
+  - list items or table rows nested wrongly
+  - headings that don't start at H1 or that skip a level
+  - roles with no standard mapping
+  - four or more pages with no headings at all
+- **Also replaced** when a font needs embedding (embedding rewrites the file and
+  drops its tags), when any page is a scan, or when the kept tags still fail veraPDF.
+- **Figure alt text** comes from the `figures` step where one of its figures overlaps
+  the tagged figure. A tagged figure it didn't find is described on its own, and the
+  same image repeated across pages (an icon) is described once. Without the `figures`
+  step, sound tags are kept but their figures stay without alt text, and the log says
+  so.
+- **To force new tags** on a PDF whose tags pass these checks but are still poor,
+  use `--mode inplace`.
+- **Not done when tags are kept:** bookmarks are not created, and the alt text added
+  to existing figures is not listed in `figure-review.csv`.
+
+Browser-printed PDFs (Chrome "Save as PDF") are tagged but usually fail the first
+three checks, so they are replaced.
 
 ### Building one PDF from a folder of page scans
 
@@ -622,8 +669,8 @@ queue still uses the original keys (`process_item_job`, `collection_rollup_job`)
 2. **Get a partition.** `workspace_partition_sync` adds a
    `workspace/<user>/<folder>` entry (e.g. `workspace/jdoe/box-12`) to the
    `workspace` partitions every 2 minutes. It also removes entries whose workspace
-   folder is gone. Turn the sensor on under **Automation → Sensors**, because sensors
-   start off. Alternatively, add the partition by hand from the job's partition picker.
+   folder is gone. Sensors start running on a fresh Dagster instance; if it was
+   turned off, turn it back on under **Automation → Sensors**. Alternatively, add the partition by hand from the job's partition picker.
 3. **Run it.** Open `workspace_process` → **Launchpad**.
    1. Pick the partition (e.g. `workspace/jdoe/box-12`) in the **Partition** box at the
       top **first**, because choosing a partition reloads the config editor.
@@ -732,7 +779,7 @@ workspace folder on the VM's Dagster, without SSH. This is the detailed referenc
    CLI relies on the sensor.
 
    ```bash
-   argonath workspace run cask:/workspace/<casId>/<folderName> --steps all,vision,reuse-ocr,embed-fonts,validate --wait
+   argonath workspace run cask:/workspace/<casId>/<folderName> --steps all --wait
    ```
 
 4. **Pull the outputs** when it's done:
@@ -743,15 +790,17 @@ workspace folder on the VM's Dagster, without SSH. This is the detailed referenc
 
 Every step defaults to off, so `--steps` is required:
 
-- **`--steps`** runs the listed steps, e.g. `--steps ocr,figures,tag-pdf`, or `all` for
-  every step. It also takes the names of on/off options, which turns them on:
-  - `vision`, `reuse-ocr`, `embed-fonts`, `validate` (you'll usually want all four)
-  - `want-description`, `want-long`, `tables`, `strict`, `paragraphs`, `correct`,
-    `skip-existing`, `ocr-text-pages`
+- **`--steps`** runs the listed steps, e.g. `--steps ocr,figures,tag-pdf`. It also takes
+  the names of on/off options, which turns them on:
+  - `vision`, `reuse-ocr`, `embed-fonts`, `validate`
+  - `want-description`, `want-long`, `tables`, `paragraphs`
+  - `strict`, `correct`, `skip-existing`, `ocr-text-pages`
 
+  `all` means every step plus the first two rows of options: what a PDF/UA and WCAG
+  result always needs. It is the same as
+  `--steps split-detect,split-apply,ocr,ocr-correct,alt-text,figures,pdf-build,tag-pdf,vision,reuse-ocr,embed-fonts,validate,want-description,want-long,tables,paragraphs`.
   Without `vision`, OCR makes no transcript, so `ocr-correct` and `correct` skip every
-  page. The common full run, the same as `all` plus the usual options:
-  `--steps split-detect,split-apply,ocr,ocr-correct,alt-text,figures,pdf-build,tag-pdf,vision,reuse-ocr,embed-fonts,validate`.
+  page.
 - **`--set key=value`** sets any `fan_out_workspace` option by its config name, for the
   text and number options `--steps` can't express, e.g. `--set min_conf=60
   --set collection_context="Wine collection papers"`. Repeat it for more options.
@@ -837,10 +886,11 @@ How `argonath` reaches Dagster:
   - **Collection doc:** `pdc_index_collection` then refreshes `itemCount` and the image,
     the same step `gold_dcs_collection_rollup` ends with.
 - **Automatic updates from the CaskFS audit log:** `bronze_collection_cask_audit` (every
-  5 minutes; turn it on in the UI) is the only sensor that reacts to bronze `tree/`
+  minute) is the only sensor that reacts to bronze `tree/`
   changes. It reads `caskfs.audit_log` straight from Postgres for writes, deletes and
-  moves under each active collection's bronze items root. Once an item has had no new
-  events for 5 minutes, the sensor handles it:
+  moves under each active collection's bronze items root. Each changed item is handled
+  on the next tick. A collection's changes wait while it has a
+  `bronze_preservica_import_collection` or `bronze_reconcile_collection` run in flight:
   - **New item, or binaries changed (`process`):** the item is queued in
     `collection_registry.job_queue` (trigger `cask-audit`). `item_queue` launches one
     `gold_dcs_process_item` run per item, at most `ARGONATH_MAX_ITEM_RUNS_IN_FLIGHT` (default
@@ -934,7 +984,7 @@ control the behavior. Set each one with an env var, or persist it with
 
 | Setting | Env var | Default | Meaning |
 |---|---|---|---|
-| `samwise.llm_model` | `DIGTK_SAMWISE_LLM_MODEL` | `qwen3.8-fp8-fast:27b` | Vision/chat model. A "Model not found" (400) error means Samwise no longer serves this name; requests Samwise rejects (4xx) fail at once instead of retrying. |
+| `samwise.llm_model` | `DIGTK_SAMWISE_LLM_MODEL` | `qwen3.8-fp8-fast:27b` | Vision/chat model. A "Model not found" (400) error means Samwise no longer serves this name; requests Samwise rejects (4xx) fail at once instead of retrying, except a 400 that only relays Samwise's own trouble reaching the model ("InternalServerError ... Connection error"), which is retried. |
 | `samwise.read_timeout_s` | `DIGTK_SAMWISE_READ_TIMEOUT_S` | 180 | Give up when Samwise has sent nothing for this long (a stalled backend), then retry. |
 | `samwise.max_call_s` | `DIGTK_SAMWISE_MAX_CALL_S` | 900 | Overall cap on one call. Hitting it is not retried, and in OCR/alt-text that page is skipped and reported. |
 | `samwise.retries` | `DIGTK_SAMWISE_RETRIES` | 6 | Attempts per call for connection errors or stalls. |
@@ -954,6 +1004,23 @@ digtk: Samwise done in 74s (2300 chars)
 A "first response" that only arrives at the very end, right before "done", means
 something between digtk and Samwise is buffering the stream. Streaming then behaves
 like a single long request, and whoever runs the proxy needs to turn buffering off.
+
+## Regression tests
+
+`exec/tests/regression` holds documents with the model's recorded replies and the
+numbers each should produce: figures, tables, headings, reading order, veraPDF result.
+The tests tag each document again from the recordings, with no network call, and fail
+when a number moves.
+
+```bash
+cd exec
+uv run pytest tests/regression --no-cov
+```
+
+Real documents that can't be committed go in a local folder named by
+`DIGTK_REGRESSION_CORPUS`. Adding a document, re-recording one after an intended
+change, and checking descriptions against the live model are covered in
+[`exec/tests/regression/README.md`](../exec/tests/regression/README.md).
 
 ## Known limitations
 

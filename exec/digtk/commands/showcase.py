@@ -7,7 +7,7 @@ Subcommands:
   pdf        — PDF derivative commands
   video      — video derivative commands
   audio      — audio derivative commands
-  es         — index items into the showcase website's Elasticsearch index
+  es         — showcase Elasticsearch indexing and versioned index/alias management
   formats    — report which media-type formats an item's bronze binaries span
   finalize   — write an item's item-level outputs after one-file-at-a-time derivatives
   build-item — assemble and write the item's complete, canonical gold item.jsonld.json
@@ -20,6 +20,7 @@ from typing import Annotated, List
 import typer
 
 from digtk.commands import audio, es, image, pdf, video
+from digtk.commands import es_schema  # noqa: F401  registers on es.app
 from digtk.lib import items, reporting, utils
 from digtk.lib.config import (
     CONFIG, ReportingCollectionOption, ReportingJobIdOption, ShowcaseGoldProjectOption, TargetArgument,

@@ -305,6 +305,40 @@ def test_chat_completion_does_not_retry_client_errors(monkeypatch, status, messa
     assert len(calls) == 1
 
 
+class _BodyError(_StatusError):
+    """A status error whose explanation is only in the response body, as the
+    openai SDK raises for Samwise's {"detail": ...} errors."""
+
+    def __init__(self, status_code, message, body):
+        super().__init__(status_code, message)
+        self.body = body
+
+
+_UPSTREAM_BODY = {"detail": "litellm.InternalServerError: InternalServerError: OpenAIException - "
+                            "Connection error.. Received Model Group=qwen\nAvailable Model Group Fallbacks=None"}
+
+
+def test_chat_completion_retries_400_relaying_a_backend_failure(monkeypatch):
+    monkeypatch.setattr(ai.time, "sleep", lambda s: None)
+    calls = []
+    monkeypatch.setattr(ai, "get_client", lambda opts: _client_raising(
+        [_BodyError(400, "Error code: 400", _UPSTREAM_BODY)] * 2, calls))
+
+    assert ai.chat_completion("hi") == "ok"
+    assert len(calls) == 3
+
+
+def test_chat_completion_reports_body_detail_of_a_client_error(monkeypatch):
+    monkeypatch.setattr(ai.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("must not retry")))
+    calls = []
+    monkeypatch.setattr(ai, "get_client", lambda opts: _client_raising(
+        [_BodyError(400, "Error code: 400", {"detail": "Model not found"})], calls))
+
+    with pytest.raises(RuntimeError, match=r"rejected the request \(400\): Error code: 400: Model not found"):
+        ai.chat_completion("hi")
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("status", [429, 500, 503])
 def test_chat_completion_retries_rate_limits_and_server_errors(monkeypatch, status):
     monkeypatch.setattr(ai.time, "sleep", lambda s: None)

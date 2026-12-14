@@ -9,6 +9,12 @@ never an "image of…" opener (screen-reader context already announces it's
 an image), people named only when the collection wants it, short legible
 text quoted when significant.
 
+The writing rules are the UC Davis Library's "Accessibility: Alt Text
+Writing Guide" (GUIDE_URL), condensed into GUIDE_PRINCIPLES and
+GUIDE_BY_TYPE; guide_rules() is what both this prompt and the per-figure
+prompt (figures.py) put in front of the model. Change the rules there, not
+in the prompts.
+
 Flow: build_alt_prompt() -> generate_alt() -> (alt, description,
 long_description, flags).
 Non-empty flags mean a human should look: TOO_LONG survivors, banned
@@ -24,6 +30,66 @@ from digtk.lib import ai, utils
 DEFAULT_MAX_ALT_CHARS = 150
 LENGTH_GRACE = 20  # chars over max before TOO_LONG flags; models overshoot slightly
 RAW_LOG_CHARS = 500  # raw reply chars logged on failure
+
+GUIDE_URL = "https://staff.library.ucdavis.edu/how-do-i/create/accessibility/alt-text/"
+
+# The guide's core principles, as instructions.
+GUIDE_PRINCIPLES = (
+    "Describe meaning, not just appearance: say what the image tells a reader of this "
+    "page, as information, not as a picture painted in words.",
+    "Be specific and concrete: give names, places, dates, part names and quantities "
+    "when they are known and relevant; do not add detail that carries no meaning here.",
+    "Be concise and skip the preamble: a screen reader already announces an image, so "
+    "never open with \"Image of\", \"Photo of\" or similar, and do not cut meaning to fit a length.",
+    "Include legible text in the image only when it is central to what the image "
+    "communicates; leave it out when the caption or nearby text already has it or when "
+    "it is incidental.",
+    "Do not repeat the caption, heading or nearby text: the reader hears those too, so "
+    "say what they leave out.",
+    "Describe unidentified people by role or visible context; make no assumption about "
+    "identity, race or age that the context does not support.",
+)
+
+# The guide's advice per image type. Keys are figure kinds (figures.KINDS) and
+# the wider types a whole page image can be.
+GUIDE_BY_TYPE = {
+    "photo": "Photograph: who or what it shows (named when known), what is happening, "
+             "where and when if known, and the details that matter in this context.",
+    "people": "People: who the person is if known, what they are doing, and any "
+              "contextually significant detail.",
+    "place": "Place or event: the location (specific when known), the time period and "
+             "what is happening.",
+    "document": "Document, letter or manuscript: summarize the key content; transcribe "
+                "word for word only when the exact wording matters; for part of a longer "
+                "document, say which part.",
+    "map": "Map: the geographic scope, date, purpose and the notable features relevant here.",
+    "drawing": "Artwork, illustration or poster: the medium or format, the subject, the "
+               "artist and date if known, and any text that is part of it.",
+    "chart": "Chart, graph or data visualization: state the key finding or trend with its "
+             "main numbers, not just the chart type; someone who hears only the alt "
+             "should get the takeaway.",
+    "diagram": "Diagram or technical drawing: what it explains and how the parts relate; "
+               "name labeled parts by what the page calls them, not only by their letter "
+               "or number.",
+    "object": "Object or artifact: what it is, its material and condition if relevant, "
+              "and its significance in context.",
+}
+GUIDE_BY_TYPE["illustration"] = GUIDE_BY_TYPE["drawing"]
+
+
+def guide_rules(kinds=None):
+    """The library alt text guide as prompt text: the principles, then the
+    advice for the given image types.
+
+    :param list[str]|None kinds: GUIDE_BY_TYPE keys to include; None for every type
+        (a whole page image could be any of them). Unknown kinds are ignored.
+    :returns: Lines starting with '- '.
+    :rtype: str
+    """
+    types = dict.fromkeys(GUIDE_BY_TYPE[k] for k in (GUIDE_BY_TYPE if kinds is None else kinds)
+                          if k in GUIDE_BY_TYPE)
+    return "\n".join(f"- {line}" for line in (*GUIDE_PRINCIPLES, *types))
+
 
 # Openers that add nothing for screen-reader users (context announces it's an image).
 _BANNED_OPENERS = re.compile(
@@ -58,7 +124,7 @@ def build_alt_prompt(metadata, opts={}):
     people = ("Name people identified in the metadata when they are clearly the subject."
               if opts.get("name_people", True) else
               "Do not name individuals; describe them generically.")
-    transcribe = ("If short text or signage is significant and legible, quote it exactly."
+    transcribe = ("If short text or signage is central to the image and legible, quote it exactly."
                   if opts.get("transcribe_text", True) else
                   "Do not transcribe visible text.")
     desc_ask = (
@@ -83,7 +149,10 @@ Item metadata (context only — describe what is VISIBLE, do not copy metadata v
   Existing description: {metadata.get("description") or "(none)"}
   Date: {metadata.get("date") or "(unknown)"}  Creator: {metadata.get("creator") or "(unknown)"}{page_line}
 
-Write "alt": one sentence, at most {max_chars} characters, stating the image's essential visual content. Never begin with "image of", "photo of", "picture of" or similar. {people} {transcribe}
+Follow the UC Davis Library alt text writing guide:
+{guide_rules()}
+
+Write "alt": one sentence, at most {max_chars} characters, stating what the image communicates. Never begin with "image of", "photo of", "picture of" or similar. {people} {transcribe}
 Tone: {opts.get("tone", "neutral, factual")}. Follow {opts.get("language", "en-US")} conventions. {opts.get("extra_instructions", "")}{desc_ask}{long_ask}
 
 Return ONLY a JSON object: {{"alt": "...", "description": "..." or null, "long_description": "..." or null}}"""

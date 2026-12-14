@@ -1,0 +1,40 @@
+{
+ "version": 2,
+ "columns": 1,
+ "blocks": [
+  {
+   "type": "heading",
+   "level": 2,
+   "text": "Lubricants"
+  },
+  {
+   "type": "text",
+   "text": "Use the grade the engine maker lists for the work the tractor does."
+  },
+  {
+   "type": "table",
+   "header": [
+    "Grade",
+    "Service"
+   ],
+   "rows": [
+    [
+     "SA",
+     "Utility engines"
+    ],
+    [
+     "SB",
+     "Light duty engines"
+    ],
+    [
+     "CD",
+     "Severe duty diesel engines"
+    ]
+   ]
+  },
+  {
+   "type": "text",
+   "text": "Record every oil change in the service log at the back of this guide."
+  }
+ ]
+}

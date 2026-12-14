@@ -300,6 +300,42 @@ def test_columnize_full_width_heading_is_its_own_band():
     assert [w.text for w in lines[1].words] == ["L0", "L0", "L0"]  # left piece only
 
 
+def _offset_column_words(n_left=10, n_right=10):
+    """Two columns whose baselines sit 8pt apart, so no line holds both.
+
+    Word starts shift from line to line, as in real prose, so the only clear
+    vertical gap is the one between the columns.
+    """
+    return (_ragged_block(50, 700, "L", n_left) + _ragged_block(300, 692, "R", n_right))
+
+
+def _ragged_block(x, y, label, n):
+    return [_w(x + 22 * k + 5 * (i % 4), y - 20 * i, f"{label}{i}")
+            for i in range(n) for k in range(4)]
+
+
+def test_columnize_finds_columns_with_offset_baselines():
+    lines, _locate, n_gutters = pdf_tag._columnize(pdf_tag._lines(_offset_column_words()), 2)
+    assert n_gutters == 1
+    order = [ln.words[0].text for ln in lines]
+    assert order == [f"L{i}" for i in range(10)] + [f"R{i}" for i in range(10)]
+
+
+def test_columnize_finds_a_column_that_is_mostly_figures():
+    # 30 left lines, 4 right lines at the top: the rest of the right column is a figure
+    lines, _locate, n_gutters = pdf_tag._columnize(pdf_tag._lines(_offset_column_words(30, 4)), 2)
+    assert n_gutters == 1
+    order = [ln.words[0].text for ln in lines]
+    assert order == [f"L{i}" for i in range(30)] + [f"R{i}" for i in range(4)]
+
+
+def test_columnize_blocks_at_opposite_corners_are_not_columns():
+    words = _ragged_block(50, 700, "T", 6) + _ragged_block(300, 400, "B", 6)
+    lines, _locate, n_gutters = pdf_tag._columnize(pdf_tag._lines(words), 2)
+    assert n_gutters == 0
+    assert [ln.words[0].text for ln in lines] == [f"T{i}" for i in range(6)] + [f"B{i}" for i in range(6)]
+
+
 def test_local_bands_split_two_column_box_without_layout():
     lines, _locate, found = pdf_tag._columnize(pdf_tag._lines(_two_column_words(4)), None)
     assert found == 1
@@ -311,6 +347,81 @@ def test_single_column_keeps_top_to_bottom_order():
     lines, _locate, n = pdf_tag._columnize(pdf_tag._lines(words), 1)
     assert n == 0
     assert [ln.words[0].text for ln in lines] == [f"w{i}" for i in range(8)]
+
+
+# --- table rows ---------------------------------------------------------------
+
+def _line_at(y, *words):
+    """A line from (x, text) pairs."""
+    return pdf_tag._Line([_w(x, y, text) for x, text in words])
+
+
+WRAPPED_BLOCKS = [{"type": "table", "header": ["Code", "Service"], "rows": [
+    ["SA", "Utility Gasoline and Diesel Engine Service"],
+    ["SB", "Minimum-Duty Gasoline Engine Service"],
+    ["CA", "Light-Duty Diesel Engine Service"],
+]}]
+
+
+def _wrapped_lines():
+    return [
+        _line_at(700, (50, "Code"), (130, "Service")),
+        _line_at(680, (50, "SA"), (130, "Utility"), (170, "Gasoline"), (215, "and"), (235, "Diesel")),
+        _line_at(668, (130, "Engine"), (170, "Service")),
+        _line_at(650, (50, "SB"), (130, "Minimum-Duty"), (200, "Gasoline"), (245, "Engine")),
+        _line_at(638, (130, "Service")),
+        _line_at(620, (50, "CA"), (130, "Light-Duty"), (185, "Diesel"), (220, "Engine"), (255, "Service")),
+    ]
+
+
+def test_wrapped_cell_lines_join_their_row():
+    elements = pdf_tag._match_layout(_wrapped_lines(), WRAPPED_BLOCKS)
+    assert len(elements) == 1
+    table = elements[0]
+    assert [[" ".join(w.text for w in c) for c in r.cells] for r in table.rows] == [
+        ["Code", "Service"],
+        ["SA", "Utility Gasoline and Diesel Engine Service"],
+        ["SB", "Minimum-Duty Gasoline Engine Service"],
+        ["CA", "Light-Duty Diesel Engine Service"],
+    ]
+    assert len(table.rows[1].line.words) == 7  # the row's line carries the wrapped words too
+
+
+def test_wrapped_first_column_cell_goes_back_to_its_column():
+    blocks = [{"type": "table", "rows": [["Front wheel bearings", "Repack"], ["Engine oil", "Change"]]}]
+    lines = [
+        _line_at(700, (50, "Front"), (85, "wheel"), (200, "Repack")),
+        _line_at(688, (50, "bearings")),
+        _line_at(670, (50, "Engine"), (90, "oil"), (200, "Change")),
+    ]
+    table = pdf_tag._match_layout(lines, blocks)[0]
+    assert [[" ".join(w.text for w in c) for c in r.cells] for r in table.rows] == [
+        ["Front wheel bearings", "Repack"], ["Engine oil", "Change"]]
+
+
+def test_next_row_is_not_taken_as_a_wrapped_line():
+    blocks = [{"type": "table", "rows": [["Oil filter change", "100"], ["Oil change", "50"], ["Grease", "10"]]}]
+    lines = [
+        _line_at(700, (50, "Oil"), (75, "filter"), (200, "100")),
+        _line_at(680, (50, "Oil"), (75, "change"), (200, "50")),
+        _line_at(660, (50, "Grease"), (200, "10")),
+    ]
+    table = pdf_tag._match_layout(lines, blocks)[0]
+    assert len(table.rows) == 3
+
+
+def test_table_rows_win_over_an_earlier_text_block_and_match_past_lookahead():
+    # the paragraph shares the header's words, and the table sits below more prose than 'lookahead'
+    blocks = [{"type": "text", "text": "Each code and service is listed below with filler prose"},
+              {"type": "table", "header": ["Code", "Service"], "rows": [["SA", "Utility"], ["SB", "Minimum"]]}]
+    lines = [_line_at(900 - 10 * i, (50, "filler"), (90, "prose")) for i in range(6)]
+    lines += [_line_at(700, (50, "Code"), (130, "Service")),
+              _line_at(680, (50, "SA"), (130, "Utility")),
+              _line_at(660, (50, "SB"), (130, "Minimum"))]
+    elements = pdf_tag._match_layout(lines, blocks, {"lookahead": 2})
+    table = elements[-1]
+    assert isinstance(table, pdf_tag._TableGroup)
+    assert [r.header for r in table.rows] == [True, False, False]
 
 
 # --- block helpers ------------------------------------------------------------
@@ -512,6 +623,21 @@ def test_figure_output_passes_pdf_ua(tmp_path):
     assert pdf_tag.validate_ua(str(dest))["compliant"] is True
 
 
+def test_caption_claiming_a_whole_list_drops_the_list():
+    # the layout calls the caption a one-item list; once the caption claims
+    # that line the empty list must go, or the reading-order sort fails
+    w = lambda x, y, t: pdf_tag._Word(0, x, y, t, size=10.0)
+    words = [w(100, 380, "Figure"), w(140, 380, "1"), w(160, 380, "Sales"),
+             w(200, 380, "by"), w(220, 380, "year"),
+             w(100, 200, "Unrelated"), w(160, 200, "prose"), w(210, 200, "below")]
+    layout = {"blocks": [{"type": "list", "items": ["Figure 1 Sales by year"]},
+                         {"type": "text", "text": "Unrelated prose below"}]}
+    elements, figs = pdf_tag._build_elements(
+        words, layout, {"figures": [CHART_SPEC], "page_box": [0, 0, 612, 792]})
+    assert not any(isinstance(e, pdf_tag._ListGroup) for e in elements)
+    assert figs[0].caption_line.text == "Figure 1 Sales by year"
+
+
 def test_claim_captions_takes_wrapped_caption_lines():
     w = lambda x, y, t: pdf_tag._Word(0, x, y, t, size=10.0)
     l1 = pdf_tag._Line([w(100, 200, "Figure"), w(140, 200, "2"), w(160, 200, "Rainfall")])
@@ -521,3 +647,18 @@ def test_claim_captions_takes_wrapped_caption_lines():
     out = pdf_tag._claim_captions([fig], [l1, l2, body], 792)
     assert out == [body]
     assert fig.caption_line.text == "Figure 2 Rainfall by month"
+
+
+def test_keep_text_figure_leaves_its_words_in_the_text_flow():
+    # comics: balloon text inside a panel stays readable, not hidden behind /Alt
+    w = lambda x, y, t: pdf_tag._Word(0, x, y, t, size=10.0)
+    words = [w(200, 500, "WHERE"), w(260, 500, "ARE"), w(300, 500, "YOU"), w(340, 500, "GOING?")]
+    panel = {"bbox": [0.1, 0.1, 0.9, 0.9], "alt": "A man shouts.", "caption": "",
+             "kind": "drawing", "keep_text": True}
+    elements, figs = pdf_tag._build_elements(words, None, {"figures": [panel], "page_box": [0, 0, 612, 792]})
+    assert figs[0].words == []
+    assert any(isinstance(e, pdf_tag._Line) and e.text == "WHERE ARE YOU GOING?" for e in elements)
+    _, figs = pdf_tag._build_elements(words, None, {"figures": [dict(panel, keep_text=False)],
+                                                    "page_box": [0, 0, 612, 792]})
+    assert len(figs[0].words) == 4
+

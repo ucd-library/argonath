@@ -3,15 +3,9 @@ Turns CaskFS audit-log events under registered collections' bronze items
 into per-item work: process (derivatives and all), reindex (metadata only)
 or delete from the showcase index. Read by Dagster's bronze_collection_cask_audit.
 """
-import os
-from datetime import datetime, timezone
-
 from digtk.lib import cask_audit, fs, items
 from digtk.models import collection as collection_model
 from digtk.models.digital_website import item_record
-
-# Quiet time before an item's changes are acted on. Shortened in test stacks.
-DEFAULT_SETTLE_SECONDS = int(os.environ.get("ARGONATH_CASK_AUDIT_SETTLE_SECONDS", "300"))
 
 # Files whose change needs no new derivatives.
 METADATA_FILES = {"metadata.json", "identifiers.json"}
@@ -88,7 +82,7 @@ def _group_events(events, roots):
 
     :param list[dict] events: cask_audit.read_events() rows.
     :param list[dict] roots: watched_roots()'s result.
-    :returns: {group id: {"kind", "key", "folder"?, "files": set, "first_id", "last_id", "last_created"}}.
+    :returns: {group id: {"kind", "key", "folder"?, "files": set, "dirs": bool, "first_id", "last_id"}}.
     :rtype: dict
     """
     groups = {}
@@ -107,7 +101,6 @@ def _group_events(events, roots):
                 "files": set(), "dirs": False, "first_id": event["audit_log_id"],
             })
             group["last_id"] = event["audit_log_id"]
-            group["last_created"] = event["created"]
             if event["resource_type"] == "directory":
                 group["dirs"] = True
             elif target.get("rel"):
@@ -128,7 +121,7 @@ def _metadata_only(group):
 
 
 def _classify(group, current_arks):
-    """Decides process, reindex, delete or skip for one settled item.
+    """Decides process, reindex, delete or skip for one changed item.
 
     :param dict group: A _group_events() item group.
     :param callable current_arks: key -> set of ARKs now in that collection.
@@ -165,17 +158,17 @@ def start_cursor(opts={}):
 
 
 def changes(cursor, opts={}):
-    """Reads audit events after the cursor and returns settled per-item work.
-    An item or collection is settled once its newest event is older than
-    'settle_seconds'; unsettled ones are left for a later call.
+    """Reads audit events after the cursor and returns per-item work.
+    Changes are acted on right away, except in 'hold' collections (mid-import),
+    whose events hold the cursor until a later call.
 
     :param dict cursor: {"after": int, "done": {group id: last event id}}.
-    :param dict opts: 'settle_seconds' (default 300), 'limit', 'now'
-        (datetime, for tests), 'conn' (CaskFS), 'registry_conn'.
+    :param dict opts: 'hold' (collection keys to hold), 'limit', 'conn'
+        (CaskFS), 'registry_conn'.
     :returns: {"process": [folder], "reindex": {key: [folder]}, "delete": {key: [ark]},
         "cleanup": {key: [folder]} (every deleted folder, for its silver/gold),
         "collections": [key], "removed": [key] (collections gone from bronze),
-        "skipped": [{"folder", "reason"}], "deferred": int, "cursor": dict}.
+        "skipped": [{"folder", "reason"}], "held": [key], "cursor": dict}.
     :rtype: dict
     """
     after = int(cursor.get("after", 0))
@@ -187,8 +180,6 @@ def changes(cursor, opts={}):
         read_opts["conn"] = opts["conn"]
     events = cask_audit.read_events(after, read_opts)
 
-    now = opts.get("now") or datetime.now(timezone.utc)
-    settle = opts.get("settle_seconds", DEFAULT_SETTLE_SECONDS)
     arks_by_key = {}
 
     def current_arks(key):
@@ -207,14 +198,18 @@ def changes(cursor, opts={}):
 
     result = {
         "process": [], "reindex": {}, "delete": {}, "cleanup": {}, "collections": [], "removed": [],
-        "skipped": [], "deferred": 0,
+        "skipped": [], "held": [],
     }
-    deferred_ids = []
+    hold = set(opts.get("hold") or [])
+    held_ids = []
     for gid, group in _group_events(events, roots).items():
         if done.get(gid, 0) >= group["last_id"]:
             continue
-        if (now - group["last_created"]).total_seconds() < settle:
-            deferred_ids.append(group["first_id"])
+        # mid-import, wait for the run to end
+        if group["key"] in hold:
+            held_ids.append(group["first_id"])
+            if group["key"] not in result["held"]:
+                result["held"].append(group["key"])
             continue
         done[gid] = group["last_id"]
         # whole collection deleted, nothing per item
@@ -237,11 +232,11 @@ def changes(cursor, opts={}):
                 result["skipped"].append({"folder": group["folder"], "reason": reason})
             result["cleanup"].setdefault(group["key"], []).append(group["folder"])
 
-    if deferred_ids:
-        new_after = min(deferred_ids) - 1
+    if held_ids:
+        new_after = min(held_ids) - 1
     else:
         new_after = max([after] + [e["audit_log_id"] for e in events])
     result["removed"].sort()
-    result["deferred"] = len(deferred_ids)
+    result["held"].sort()
     result["cursor"] = {"after": new_after, "done": {g: i for g, i in done.items() if i > new_after}}
     return result

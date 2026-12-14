@@ -22,7 +22,9 @@ assembles a searchable PDF, optionally overlays alt text (generate_alt_text's
 output, if present) and a vision-generated table/heading layout (layout.py,
 cached as its own derivative), tags it PDF/UA-1, validates it with veraPDF,
 and publishes the tagged PDF with lineage back to the source PDF and any
-alt-text/layout derivatives read.
+alt-text/layout derivatives read. A PDF that arrives already tagged is
+inspected first (existing_tags.inspect()): sound tags are kept and only what
+they lack is added; faulty ones are replaced, and the result records why.
 
 prepare_tag_pdf_pages(): tag_pdf()'s per-page work (text layer, vision
 layout, figures) for some or all of a PDF's pages, cached per page so separate
@@ -36,12 +38,15 @@ publishes — both prepare their own inputs in-process (see digtk.models.prep).
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 
 from digtk.lib import derivative, fs, image_magick, items, ocr_utils, utils
 from digtk.lib.config import CONFIG
 from digtk.lib.schema import ARGONATH_NS
-from digtk.models import alt_utils, figures, layout, ocr, pdf_inplace, pdf_tag, pdf_utils, prep
+from digtk.models import (
+    alt_utils, existing_tags, figures, layout, ocr, pdf_inplace, pdf_tag, pdf_utils, prep,
+)
 
 # Distinguishes this lineage from _LINK_RELATION_BY_SUBDIR's "derivativeOf"/
 # "ocrPrepOf" (digtk.models.digital_website.image/.pdf) — these are accessibility
@@ -61,11 +66,11 @@ TEXT_LAYER_VERSION = 1
 # Not for Tesseract ('lang' is BCP-47 here).
 _NON_TESSERACT_OPTS = {"lang", "min_conf", "files", "pages", "reuse_ocr", "correct", "skip_existing",
                        "name", "title", "base_sources", "alt_paths", "mode", "embed_fonts",
-                       "figures", "geometry", "text_flags"}
+                       "figures", "geometry", "text_flags", "keep_tags"}
 # Tesseract-opts keys that only affect tagging, never a page's words — left out
 # of the text-layer cache key so changing them doesn't redo OCR.
 _TAG_ONLY_OPTS = {"strict", "lookahead", "tables", "paragraphs", "validate", "vision_width",
-                  "collection_context", "max_alt_chars", "transcribe_text"}
+                  "collection_context", "max_alt_chars", "transcribe_text", "comic"}
 
 # _file_sha1() memo: (path, size, mtime_ns) -> sha1.
 _SHA1_MEMO = {}
@@ -692,7 +697,7 @@ def _figure_specs(item, pages, images, alt, opts):
         if fresh:
             new_rows.setdefault(filename, (page["source_path"], []))[1].extend(
                 dict(f, page=page["page_no"] or 1) for f in figs)
-        specs.append(figures.for_tagger(figs))
+        specs.append(figures.for_tagger(figs, keep_text=bool(opts.get("comic"))))
     _append_reviews(item, new_rows, opts)
     return specs
 
@@ -755,6 +760,116 @@ def _embed_fonts(pdf_path, tmp_dir, stats):
     return pdf_path
 
 
+def _figure_alt(alt, long_desc):
+    """A figure's /Alt text: the alt, then its long description.
+
+    :rtype: str
+    """
+    alt, long_desc = (alt or "").strip(), (long_desc or "").strip()
+    return f"{alt} {long_desc}".strip() if alt and long_desc else alt
+
+
+def _keep_existing_tags(item, pages, tmp_dir, opts):
+    """Keep a PDF's own tags when they are sound, adding only what they lack.
+
+    Kept when existing_tags.inspect() finds no blocking problem, every font
+    is embedded (embedding rewrites the file and drops its tags) and the
+    finished file validates. A file that still fails validation is rebuilt
+    by the caller, unless the only gap is figure alt text with the figures
+    step off — rebuilding without figures would not fill it either.
+
+    :param ItemLocation item: Resolved item location.
+    :param list[dict] pages: stage_pages() entries of one PDF, every page with text.
+    :param str tmp_dir: Local working directory.
+    :param dict opts: _build_inplace_document() opts.
+    :returns: (result or None, info) — result is tag_pdf()'s per-PDF shape
+        when the tags were kept; info is {'found', 'kept', 'problems' ([str]),
+        'figures', 'figures_without_alt'} for the result either way.
+    :rtype: tuple
+    """
+    name, title = opts["name"], opts["title"]
+    src = pages[0]["pdf_path"]
+    report = existing_tags.inspect(src)
+    info = {"found": report["tagged"], "kept": False,
+            "problems": [p["detail"] for p in report["problems"]],
+            "figures": report["figures"], "figures_without_alt": report["figures_without_alt"]}
+    if not report["tagged"]:
+        return None, info
+    utils.log(f"{name}: {existing_tags.summary(report)}")
+    if not report["usable"]:
+        return None, info
+    if opts.get("embed_fonts", True):
+        missing = pdf_inplace.unembedded_fonts(src)
+        if missing:
+            info["problems"] = [f"fonts are not embedded ({', '.join(missing)}); embedding them drops the tags"]
+            utils.log(f"{name}: existing tags replaced: {info['problems'][0]}")
+            return None, info
+
+    want_figures = bool(opts.get("figures")) and report["figures_without_alt"] > 0
+    source_files = list(opts["base_sources"])
+    specs = None
+    if want_figures:
+        specs = _alt_and_layouts(item, pages, tmp_dir, source_files, {**opts, "tables": False})["figures"]
+    fig_opts = {k: v for k, v in opts.items() if k not in ("figures", "alt", "layouts")}
+    blocks = {}
+
+    def describe(page_index, bbox):
+        page = pages[page_index]
+        if page_index not in blocks:
+            blocks[page_index] = figures.page_text_blocks(page)
+        try:
+            crop = figures.source_crop(page, None, bbox)
+            alt, long_desc, _ = figures.describe(crop, "figure", "", {
+                **fig_opts, "page": (page["page_no"] or 1, page["count"] or 1),
+                "nearby": figures.nearby_text(blocks[page_index], {"bbox": bbox, "caption": "", "label": ""}),
+            })
+        except (ValueError, RuntimeError) as e:
+            utils.warn(f"{name} page {page_index + 1}: existing figure not described: {e}")
+            return ""
+        return _figure_alt(alt, long_desc)
+
+    kept_path = os.path.join(tmp_dir, f"{pages[0]['stem']}-kept.pdf")
+    stats = existing_tags.complete(src, kept_path, title, {
+        "lang": opts.get("lang", "en-US"), "figures": specs,
+        "describe": describe if want_figures else None,
+    })
+    compliance = {}
+    if opts.get("validate", True):
+        compliance = pdf_tag.validate_ua(kept_path, opts={"verapdf": CONFIG["accessibility"]["verapdf_bin"]})
+    missing_alt = stats["figures_without_alt"]
+    alt_gap_only = missing_alt > 0 and not opts.get("figures")
+    failed = (not compliance["compliant"]) if compliance else missing_alt > 0
+    if failed and not alt_gap_only:
+        why = (f"{compliance['failed_rules']} PDF/UA rule(s) still fail with the existing tags kept"
+               if compliance else f"{missing_alt} existing figure(s) could not be given alt text")
+        info["problems"] = [why]
+        utils.log(f"{name}: existing tags replaced: {why}")
+        return None, info
+    if alt_gap_only:
+        utils.warn(f"{name}: existing tags kept, but {missing_alt} figure(s) have no alt text; "
+                   "run with the figures step to describe them")
+
+    info.update(kept=True, figures_without_alt=missing_alt)
+    searchable_path = os.path.join(tmp_dir, f"{pages[0]['stem']}-searchable.pdf")
+    shutil.copyfile(src, searchable_path)  # already searchable: every page has text
+    text_path = os.path.join(tmp_dir, f"{pages[0]['stem']}-text.txt")
+    with open(text_path, "w", encoding="utf-8") as f:
+        f.write("\f".join(pdf_inplace.page_texts(src)) + "\n")  # form feed between pages
+
+    def keep(_src, dest, _title, _opts):
+        os.replace(kept_path, dest)
+        return stats
+
+    utils.log(f"{name}: existing tags kept ({stats['alt_added']} figure(s) given alt text)")
+    return _tag_and_publish(item, keep, {
+        **opts, "alt": None, "layouts": None, "figures": None, "validate": False,
+        "tmp_dir": tmp_dir, "searchable_path": searchable_path, "text_path": text_path,
+        "source_files": source_files, "searchable_sources": list(opts["base_sources"]),
+        "stats": {**compliance, "mode": "inplace", "ocr_pages": 0, "reused_ocr_pages": 0,
+                  "corrections": 0, "existing_tags": info},
+    }), info
+
+
 def _build_inplace_document(item, pages, tmp_dir, opts):
     """Tag one PDF in place: original pages kept, OCR text added to scan pages.
 
@@ -765,9 +880,12 @@ def _build_inplace_document(item, pages, tmp_dir, opts):
     :param list[dict] pages: stage_pages() entries of one PDF, unrasterized.
     :param str tmp_dir: Local working directory.
     :param dict opts: _build_document() opts plus 'text_flags' (one bool per
-        page) and 'embed_fonts' (bool, default True).
-    :returns: tag_pdf()'s per-PDF result shape, plus 'mode': 'inplace' and
-        'ocr_pages' (pages given an OCR layer).
+        page), 'embed_fonts' (bool, default True) and 'keep_tags' (bool,
+        default True — keep the PDF's own tags when they are sound, see
+        _keep_existing_tags()).
+    :returns: tag_pdf()'s per-PDF result shape, plus 'mode': 'inplace',
+        'ocr_pages' (pages given an OCR layer) and, for a PDF that arrived
+        tagged, 'existing_tags' ({'found', 'kept', 'problems', ...}).
     :rtype: dict
     """
     name, title = opts["name"], opts["title"]
@@ -775,6 +893,12 @@ def _build_inplace_document(item, pages, tmp_dir, opts):
     page_opts = _page_opts(opts, flat=True)
     tesseract_opts = page_opts["tesseract_opts"]
     stats = {"mode": "inplace", "ocr_pages": 0, "reused_ocr_pages": 0, "corrections": 0}
+    if opts.get("keep_tags", True) and all(opts["text_flags"]):
+        kept, existing = _keep_existing_tags(item, pages, tmp_dir, opts)
+        if kept is not None:
+            return kept
+        if existing["found"]:
+            stats["existing_tags"] = existing
     source_files = list(opts["base_sources"])
 
     working = pages[0]["pdf_path"]
@@ -856,8 +980,9 @@ def tag_pdf(target, opts={}):
         in-page figures, detecting pages not yet done; see figures.py);
         'geometry' ('tesseract' default, or 'qwen' for handwriting — the
         text layer from vision line boxes). 'mode' ('auto' default —
-        in place when any page has extractable text, else rebuild; 'inplace';
-        'rebuild'); 'embed_fonts' (bool, default True — in place only).
+        in place when any page has extractable text, else rebuild, and a PDF
+        whose own tags are sound keeps them; 'inplace' and 'rebuild' always
+        write new tags); 'embed_fonts' (bool, default True — in place only).
     :returns: {"status": "success", "ark": str|None, "item": str (see
         items.item_id()), "pdfs": {filename: {**tag_scan_pdf stats,
         **validate_ua result (if opts['validate']), "path": "cask:/...",
@@ -905,7 +1030,9 @@ def tag_pdf(target, opts={}):
             inplace, text_flags = _document_mode(pages, opts)
             if inplace:
                 utils.log(f"{filename}: tagging in place ({sum(text_flags)}/{len(pages)} page(s) with text)")
-                pdfs[filename] = _build_inplace_document(item, pages, tmp_dir, {**doc_opts, "text_flags": text_flags})
+                # only auto weighs the PDF's own tags; naming a mode forces new ones
+                pdfs[filename] = _build_inplace_document(item, pages, tmp_dir, {
+                    **doc_opts, "text_flags": text_flags, "keep_tags": opts.get("mode", "auto") == "auto"})
                 continue
             # pages are rasterized as needed (see _cached_page_words())
             pdfs[filename] = {**_build_document(item, pages, tmp_dir, doc_opts), "mode": "rebuild"}
@@ -923,7 +1050,8 @@ def prepare_tag_pdf_pages(target, opts={}):
     (figures.page_figures()). A later tag_pdf() with the same opts finds all of
     it cached and only assembles, tags and validates — so page ranges can run
     in separate processes first (see digtk.models.remediation). Anything not
-    cached (a failed page) is simply done by tag_pdf() itself.
+    cached (a failed page) is simply done by tag_pdf() itself. A PDF whose own
+    tags tag_pdf() will likely keep is skipped (see _likely_keeps_existing_tags()).
 
     :param str|digtk.lib.items.ItemLocation target: Item ARK, 'cask:/workspace/...'
         item path, or a resolved location — see digtk.lib.items.resolve_target().
@@ -972,6 +1100,10 @@ def prepare_tag_pdf_pages(target, opts={}):
         for pages in pages_by_pdf.values():
             filename = pages[0]["filename"]
             inplace, text_flags = _document_mode(pages, opts)
+            if inplace and _likely_keeps_existing_tags(pages[0]["pdf_path"], text_flags, opts):
+                utils.log(f"{filename}: existing tags are sound; tag-pdf keeps them, no page work to do")
+                pdfs[filename] = {"skipped": "existing tags are sound; tag-pdf keeps them"}
+                continue
             page_opts = _page_opts(opts, flat=inplace)
             doc_opts = {**opts, "name": filename,
                         "title": metadata.get("title") or item.ark or pages[0]["stem"]}
@@ -1000,6 +1132,27 @@ def prepare_tag_pdf_pages(target, opts={}):
     if failed:
         result["status"] = "partial"
     return result
+
+
+def _likely_keeps_existing_tags(pdf_path, text_flags, opts):
+    """Whether tag_pdf() will probably keep this PDF's own tags (see _keep_existing_tags()).
+
+    Runs only _keep_existing_tags()' cheap checks: auto mode, every page has
+    text, existing_tags.inspect() finds usable tags, and no font needs
+    embedding. If tag_pdf() rejects the tags later (veraPDF still fails), it
+    does the uncached per-page work itself.
+
+    :param str pdf_path: Local staged copy of the PDF.
+    :param list[bool] text_flags: One bool per page of the whole PDF (see _document_mode()).
+    :param dict opts: tag_pdf() opts.
+    :rtype: bool
+    """
+    if opts.get("mode", "auto") != "auto" or not text_flags or not all(text_flags):
+        return False
+    report = existing_tags.inspect(pdf_path)
+    if not (report["tagged"] and report["usable"]):
+        return False
+    return not (opts.get("embed_fonts", True) and pdf_inplace.unembedded_fonts(pdf_path))
 
 
 def _prepare_page(item, page, tmp_dir, opts):

@@ -1,18 +1,16 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 
 from digtk.models import cask_changes
 
 NOW = datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc)
-OLD = NOW - timedelta(minutes=10)
-FRESH = NOW - timedelta(minutes=1)
 KEY = "bronze/preservica/haeger"
 COLLECTION_ROOT = "cask:/bronze/preservica/haeger"
 TREE = "/bronze/preservica/haeger/latest/tree"
 
 
-def _event(eid, path, created=OLD, operation="file.write", resource_type="file", details=None):
+def _event(eid, path, created=NOW, operation="file.write", resource_type="file", details=None):
     return {
         "audit_log_id": eid, "created": created, "operation": operation,
         "resource_type": resource_type, "resource_path": path, "details": details or {},
@@ -49,7 +47,7 @@ def _gold_path(item_path):
 
 
 def _changes(cursor={"after": 0, "done": {}}, **opts):
-    return cask_changes.changes(cursor, {"now": NOW, **opts})
+    return cask_changes.changes(cursor, opts)
 
 
 def test_target_for_maps_paths_to_items_and_collection_files():
@@ -202,41 +200,40 @@ def test_a_removed_collection_is_reported_once(cask):
     assert second["removed"] == []
 
 
-def test_a_recent_item_is_deferred_and_holds_the_cursor(cask):
+def test_a_just_written_item_is_acted_on_right_away(cask):
     cask["events"] = [
         _event(10, f"{TREE}/done/metadata.json"),
-        _event(11, f"{TREE}/busy/p1.tif", created=FRESH),
-        _event(12, f"{TREE}/busy/p2.tif", created=FRESH),
+        _event(11, f"{TREE}/busy/p1.tif", created=NOW),
+        _event(12, f"{TREE}/busy/p2.tif", created=NOW),
     ]
     cask["exists"].update({f"cask:{TREE}/done", f"cask:{TREE}/busy", _gold_path("tree/done")})
 
     result = _changes()
 
     assert result["reindex"] == {KEY: [f"{TREE}/done"]}
-    assert result["process"] == []
-    assert result["deferred"] == 1
-    assert result["cursor"] == {"after": 10, "done": {}}
+    assert result["process"] == [f"{TREE}/busy"]
+    assert "deferred" not in result
+    assert result["cursor"] == {"after": 12, "done": {}}
 
 
 def test_done_items_are_not_acted_on_twice(cask):
-    cask["events"] = [_event(10, f"{TREE}/a/metadata.json"), _event(11, f"{TREE}/busy/p1.tif", created=FRESH)]
-    cask["exists"].update({f"cask:{TREE}/a", f"cask:{TREE}/busy", _gold_path("tree/a")})
+    cask["events"] = [_event(10, f"{TREE}/a/metadata.json"), _event(11, f"{TREE}/b/p1.tif")]
+    cask["exists"].update({f"cask:{TREE}/a", f"cask:{TREE}/b", _gold_path("tree/a")})
 
     first = _changes({"after": 9, "done": {}})
     second = _changes(first["cursor"])
 
     assert first["reindex"] == {KEY: [f"{TREE}/a"]}
-    assert first["cursor"] == {"after": 10, "done": {}}
+    assert first["process"] == [f"{TREE}/b"]
+    assert first["cursor"] == {"after": 11, "done": {}}
     assert second["reindex"] == {}
+    assert second["process"] == []
 
-    # a deferred item ahead of a settled one
-    cask["events"] = [_event(20, f"{TREE}/busy2/p1.tif", created=FRESH), _event(21, f"{TREE}/b/metadata.json")]
-    cask["exists"].update({f"cask:{TREE}/busy2", f"cask:{TREE}/b", _gold_path("tree/b")})
-    third = _changes({"after": 19, "done": {}})
-    fourth = _changes(third["cursor"])
+    # a group already done past the cursor
+    third = _changes({"after": 9, "done": {f"{TREE}/b": 11}})
 
-    assert third["cursor"] == {"after": 19, "done": {f"{TREE}/b": 21}}
-    assert fourth["reindex"] == {}
+    assert third["process"] == []
+    assert third["reindex"] == {KEY: [f"{TREE}/a"]}
 
 
 def test_nothing_new_keeps_the_cursor(cask):
@@ -247,3 +244,46 @@ def test_start_cursor_uses_the_newest_event(monkeypatch):
     monkeypatch.setattr(cask_changes.cask_audit, "max_event_id", lambda opts={}: 77)
 
     assert cask_changes.start_cursor() == {"after": 77, "done": {}}
+
+
+def test_a_held_collection_waits_and_holds_the_cursor(cask):
+    cask["events"] = [_event(10, f"{TREE}/a/p1.tif"), _event(11, f"{TREE}/b/p1.tif")]
+    cask["exists"].update({f"cask:{TREE}/a", f"cask:{TREE}/b"})
+
+    held = _changes({"after": 9, "done": {}}, hold={KEY})
+    released = _changes(held["cursor"])
+
+    assert held["process"] == []
+    assert held["held"] == [KEY]
+    assert held["cursor"] == {"after": 9, "done": {}}
+    assert released["process"] == [f"{TREE}/a", f"{TREE}/b"]
+    assert released["held"] == []
+
+
+def test_a_held_collection_does_not_block_others(cask, monkeypatch):
+    other_key, other_tree = "bronze/preservica/other", "/bronze/preservica/other/latest/tree"
+    monkeypatch.setattr(
+        cask_changes.collection_model, "list_active_collections",
+        lambda source_type=None, opts={}: [
+            {"name": "haeger", "group_name": "preservica"}, {"name": "other", "group_name": "preservica"},
+        ],
+    )
+    monkeypatch.setattr(
+        cask_changes.collection_model, "items_root",
+        lambda name, group, opts={}: f"cask:/bronze/{group}/{name}/latest/tree",
+    )
+    cask["events"] = [_event(10, f"{TREE}/a/p1.tif"), _event(11, f"{other_tree}/x/p1.tif")]
+    cask["exists"].update({
+        f"cask:{TREE}/a", f"cask:{other_tree}/x", "cask:/bronze/preservica/other",
+    })
+
+    first = _changes({"after": 9, "done": {}}, hold={KEY})
+    second = _changes(first["cursor"], hold={KEY})
+    released = _changes(second["cursor"])
+
+    assert first["process"] == [f"{other_tree}/x"]
+    assert first["held"] == [KEY]
+    assert first["cursor"] == {"after": 9, "done": {f"{other_tree}/x": 11}}
+    assert second["process"] == []
+    assert released["process"] == [f"{TREE}/a"]
+    assert other_key not in released["held"]

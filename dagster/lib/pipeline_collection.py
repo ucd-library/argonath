@@ -27,7 +27,8 @@ from dagster import AssetMaterialization, MetadataValue, OpExecutionContext, job
 from lib import collection_registry
 from lib.configs import ItemRunConfig, ProcessCollectionConfig, collections_partitions
 from lib.pipeline_item import normalize_item, gold_dcs_process_item
-from lib.utils import default_run_config, exec, sensor_default_status, sensor_interval
+from lib.pipeline_es_schema import es_writes_paused
+from lib.utils import IN_FLIGHT_STATUSES, default_run_config, exec, sensor_default_status, sensor_interval
 
 # Most gold_dcs_process_item runs (queued or running, from any trigger) the queue
 # sensor lets exist at once. It only submits more while there's room, so the
@@ -37,12 +38,7 @@ MAX_ITEM_RUNS_IN_FLIGHT = int(os.getenv("ARGONATH_MAX_ITEM_RUNS_IN_FLIGHT", "20"
 # Most rows one queue sensor tick submits, whatever the free capacity.
 MAX_RUNS_PER_TICK = 50
 
-_IN_FLIGHT = [
-    dg.DagsterRunStatus.QUEUED,
-    dg.DagsterRunStatus.NOT_STARTED,
-    dg.DagsterRunStatus.STARTING,
-    dg.DagsterRunStatus.STARTED,
-]
+_IN_FLIGHT = IN_FLIGHT_STATUSES
 
 
 @op
@@ -130,6 +126,10 @@ def item_queue(context: dg.SensorEvaluationContext):
     if submitted:
         collection_registry.ack(submitted)
         context.update_cursor(json.dumps({"submitted": []}))
+
+    paused = es_writes_paused(context.instance)
+    if paused:
+        return dg.SkipReason(paused)
 
     in_flight = context.instance.get_runs_count(
         dg.RunsFilter(tags={"argonath/kind": "item"}, statuses=_IN_FLIGHT),
@@ -241,6 +241,10 @@ def gold_dcs_collection_rollup_trigger(context: dg.SensorEvaluationContext):
 
     :param context: Dagster sensor evaluation context.
     """
+    paused = es_writes_paused(context.instance)
+    if paused:
+        return dg.SkipReason(paused)
+
     requests = []
     for due in collection_registry.rollups_due():
         key = due["collection"]

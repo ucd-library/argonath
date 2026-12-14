@@ -119,16 +119,19 @@ def enqueue_items(paths, opts={}):
     return _state(args)
 
 
-def cask_changes(cursor):
-    """Settled bronze item changes from the CaskFS audit log (`digtk state cask-changes`).
+def cask_changes(cursor, opts={}):
+    """Bronze item changes from the CaskFS audit log (`digtk state cask-changes`).
 
     :param dict|None cursor: The previous result's cursor; None starts at the newest event.
-    :returns: {"process", "reindex", "delete", "cleanup", "collections", "removed", "skipped", "deferred", "cursor"}.
+    :param dict opts: 'hold' (collection keys mid-import, their changes wait).
+    :returns: {"process", "reindex", "delete", "cleanup", "collections", "removed", "skipped", "held", "cursor"}.
     :rtype: dict
     """
     args = ["cask-changes"]
     if cursor is not None:
         args += ["--cursor", json.dumps(cursor)]
+    for key in opts.get("hold") or []:
+        args += ["--hold", key]
     return _state(args)
 
 

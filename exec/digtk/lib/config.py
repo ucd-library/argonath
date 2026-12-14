@@ -189,6 +189,7 @@ SHOWCASE_ES_INDEX_ENV = "SHOWCASE_ES_INDEX"
 SHOWCASE_ES_PAGE_SEARCH_INDEX_ENV = "SHOWCASE_ES_PAGE_SEARCH_INDEX"
 SHOWCASE_ES_COLLECTION_INDEX_ENV = "SHOWCASE_ES_COLLECTION_INDEX"
 SHOWCASE_PUBLISH_TAG_ENV = "DIGTK_SHOWCASE_PUBLISH_TAG"
+SHOWCASE_ES_SCHEMA_MODELS_ENV = "DIGTK_SHOWCASE_ES_SCHEMA_MODELS"
 
 # The shared postgres instance's default 'postgres' database — same one
 # cask/anduin-gateway connect to (distinct from CONFIG["postgres"]'s own
@@ -315,6 +316,7 @@ SETTINGS = [
     {"dotpath": "showcase.es_page_search_index", "env": SHOWCASE_ES_PAGE_SEARCH_INDEX_ENV, "cast": str, "secret": False},
     {"dotpath": "showcase.es_collection_index", "env": SHOWCASE_ES_COLLECTION_INDEX_ENV, "cast": str, "secret": False},
     {"dotpath": "showcase.publish_tag", "env": SHOWCASE_PUBLISH_TAG_ENV, "cast": str, "secret": False},
+    {"dotpath": "showcase.es_schema_models", "env": SHOWCASE_ES_SCHEMA_MODELS_ENV, "cast": str, "secret": False},
     {"dotpath": "ocr.orientation_word_count_threshold", "env": OCR_ORIENTATION_WORD_COUNT_THRESHOLD_ENV, "cast": int, "secret": False},
     {"dotpath": "ocr.orientation_word_confidence_threshold", "env": OCR_ORIENTATION_WORD_CONFIDENCE_THRESHOLD_ENV, "cast": float, "secret": False},
     {"dotpath": "ocr.orientation_angle_threshold", "env": OCR_ORIENTATION_ANGLE_THRESHOLD_ENV, "cast": float, "secret": False},
@@ -635,6 +637,10 @@ CONFIG = {
         # tagged collections get gold/showcase work from the cask-audit sensor.
         # Empty (default) means no gate: every registered collection is processed.
         "publish_tag": _env(SHOWCASE_PUBLISH_TAG_ENV, ""),
+        # Comma-separated showcase ES models that `digtk showcase es`'s schema commands
+        # versions together. Each has a <model>-write alias and an index config
+        # the website's init copies to gold elasticsearch/<version>/<model>.json.
+        "es_schema_models": _env(SHOWCASE_ES_SCHEMA_MODELS_ENV, "application,collection,item,page-search"),
     },
     "postgres": {
         # argonath's own app-level schema (collection registry, etc.) — the shared
@@ -802,8 +808,10 @@ OcrEnhanceOption = Annotated[Literal["auto", "gray"] | None, typer.Option(
 
 TagModeOption = Annotated[Literal["auto", "inplace", "rebuild"], typer.Option(
     "--mode",
-    help="auto: tag in place when any page has real text, else rebuild. inplace: keep "
-         "every page as produced (fonts, vector art) and OCR only pages without text. "
+    help="auto: tag in place when any page has real text, else rebuild; a PDF that is "
+         "already tagged keeps its tags when they are sound. inplace: keep "
+         "every page as produced (fonts, vector art), OCR only pages without text, and "
+         "replace any existing tags. "
          "rebuild: render pages to images and rebuild them with an OCR text layer.",
 )]
 
@@ -821,6 +829,13 @@ FiguresOption = Annotated[bool, typer.Option(
     help="Tag in-page figures (charts, photos, maps) with alt text and captions. "
          "Pages not yet run through `digtk accessibility figures` are detected now "
          "(one Samwise call per page plus one per figure, cached).",
+)]
+
+ComicOption = Annotated[bool, typer.Option(
+    help="Comic / graphic novel: describe every panel as a scene (with a long "
+         "description, without quoting the balloons), describe a page with no "
+         "detected panel as a whole, and keep balloon text readable instead of "
+         "hiding it behind the panel's alt text. Implies --figures.",
 )]
 
 GeometryOption = Annotated[Literal["tesseract", "qwen"], typer.Option(
