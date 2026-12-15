@@ -37,12 +37,20 @@ Submodule layout (all files live alongside this one in dagster/):
   lib/pipeline_remediation.py — workspace_pdf_remediation, one PDF in, one tagged
                             PDF out, for on-demand one-offs (see its own docstring)
 
+Every job runs on celery (executor=celery_job_executor() below, unless a job sets
+its own executor_def): ops go to the compute-worker queue, except ops tagged
+lib.utils.LLM_OP_TAGS (anything whose digtk command can call the LLM), which go to
+the llm-worker queue. Each worker runs one op at a time, so a pool's concurrency
+is its worker replica count.
+
 Note: Dagster inserts this file's parent directory into sys.path when loading
 via python_file in workspace.yaml, so sibling-module imports work without
 an __init__.py. Do not add __init__.py to this directory — it would shadow
 the installed dagster package.
 """
 import dagster as dg
+
+from lib.utils import celery_job_executor
 
 from lib.assets import (
     preservica_import_collection,
@@ -118,4 +126,5 @@ defs = dg.Definitions(
         gold_dcs_collection_rollup_trigger,
     ],
     resources={},
+    executor=celery_job_executor(),
 )

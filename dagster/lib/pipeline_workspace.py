@@ -59,7 +59,7 @@ from lib.tool_steps import (
     run_tool_task,
     ticked,
 )
-from lib.utils import celery_job_executor, default_run_config, exec
+from lib.utils import LLM_OP_TAGS, celery_job_executor, default_run_config, exec
 
 
 def _workspace_path(partition_key):
@@ -160,7 +160,8 @@ def _run_batch(context, tasks):
         raise RuntimeError(f"{len(failed)} of {len(tasks)} task(s) failed: {', '.join(failed)}")
 
 
-@op(ins={"tasks": In(list)})
+# `digtk workspace run` steps can call the LLM, so this runs on the llm-worker pool.
+@op(ins={"tasks": In(list)}, tags=LLM_OP_TAGS)
 def process_workspace_folder(context: OpExecutionContext, tasks: list):
     """Run the ticked split-spreads step(s) for one step's item folder(s).
 
@@ -170,7 +171,8 @@ def process_workspace_folder(context: OpExecutionContext, tasks: list):
     _run_batch(context, tasks)
 
 
-@op(ins={"tasks": In(list)})
+# `digtk workspace run` steps can call the LLM, so this runs on the llm-worker pool.
+@op(ins={"tasks": In(list)}, tags=LLM_OP_TAGS)
 def process_workspace_file(context: OpExecutionContext, tasks: list):
     """Run the ticked OCR / alt-text / tag-pdf step(s) for one step's file(s).
 
@@ -192,7 +194,8 @@ def fan_out_documents(context: OpExecutionContext, groups: list):
         yield DynamicOutput(group, mapping_key=step_key([t["id"] for t in group], used))
 
 
-@op(ins={"tasks": In(list)})
+# `digtk workspace run` steps can call the LLM, so this runs on the llm-worker pool.
+@op(ins={"tasks": In(list)}, tags=LLM_OP_TAGS)
 def process_workspace_document(context: OpExecutionContext, tasks: list):
     """Build one step's folder(s) of images into a tagged PDF, after the file steps.
 

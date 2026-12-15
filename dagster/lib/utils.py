@@ -192,6 +192,16 @@ def load_celery_run_config():
         return yaml.safe_load(f)
 
 
+# Celery queues (worker pools). Every op runs on COMPUTE_QUEUE (celery_config.yaml's
+# task_default_queue) unless tagged with LLM_OP_TAGS.
+COMPUTE_QUEUE = "compute-worker"
+# Ops whose digtk command can call the Samwise LLM (digtk.lib.ai). This pool is
+# sized by the llm-worker deployment's replica count (one task per worker).
+LLM_QUEUE = "llm-worker"
+# Op tags that route an op onto LLM_QUEUE: `@op(tags=LLM_OP_TAGS)`.
+LLM_OP_TAGS = {"dagster-celery/queue": LLM_QUEUE}
+
+
 _celery_executor = None
 
 
@@ -200,7 +210,8 @@ def celery_job_executor():
 
     Partitioned jobs don't apply their default run config to API or sensor
     launches, so unconfigured celery would fall back to a localhost broker.
-    Use this as every celery job's `executor_def=`.
+    defs.py sets it as the default executor for every job, so all ops run on
+    a celery worker pool (COMPUTE_QUEUE, or LLM_QUEUE for LLM_OP_TAGS ops).
 
     :returns: Configured executor definition.
     :rtype: dagster.ExecutorDefinition

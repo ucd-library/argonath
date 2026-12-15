@@ -725,8 +725,10 @@ queue still uses the original keys (`process_item_job`, `collection_rollup_job`)
    - **Resuming (`skip_existing`).** Skips pages that already have OCR or alt text,
      and documents whose `tagged.pdf`, `searchable.pdf` and `text.txt` all exist.
    - **Same outputs.** Per-file steps write exactly the paths a whole-folder run would.
-   - **Concurrency.** Up to 5 steps run at once (celery `worker_concurrency`), so up to
-     5 Samwise calls at a time.
+   - **Concurrency.** Tool steps run on the `llm-worker` celery pool, one step per
+     worker replica (prod: 6, so up to 6 Samwise calls at a time) across every run.
+     Steps that don't call the LLM (listing, fan-out) run on the `compute-worker` pool,
+     which also scales by replica count.
    - **Failures.** A step that fails doesn't stop the file's other steps. It shows as
      `<step>: FAILED -> ...` in the event log and the run is `partial`, so check the
      event log rather than relying on the green check. A file step only fails if every
@@ -823,6 +825,10 @@ How `argonath` reaches Dagster:
 - **Broker settings:** celery's broker settings are built into the job's executor
   (`celery_job_executor()`), so launches from the CLI, sensors and the launchpad all
   reach the deployment's RabbitMQ. The launchpad no longer shows an `execution:` block.
+- **Worker pools:** every job runs on celery. Ops that can call the LLM (`digtk
+  workspace run`, `digtk remediate-pdf run`) are tagged onto the `llm-worker` queue;
+  everything else goes to `compute-worker`. Each worker runs one op at a time, so
+  pool size is the worker replica count (prod: 6 llm, 5 compute).
 
 ### Bronze items
 

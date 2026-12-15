@@ -23,7 +23,7 @@ from dagster import OpExecutionContext, job, op
 from lib.configs import PdfRemediationConfig
 from lib.fanout_batching import emit
 from lib.tool_steps import FILE_STEP_FIELDS, option_args, ticked
-from lib.utils import celery_job_executor, default_run_config, exec
+from lib.utils import LLM_OP_TAGS, celery_job_executor, default_run_config, exec
 
 # Run tag carrying the compact remediation result.
 RESULT_TAG = "remediation/result"
@@ -69,7 +69,8 @@ def result_tag(result):
     return value
 
 
-@op
+# `digtk remediate-pdf run` calls the LLM (OCR, alt text), so this runs on the llm-worker pool.
+@op(tags=LLM_OP_TAGS)
 def remediate_pdf(context: OpExecutionContext, config: PdfRemediationConfig):
     """Remediate config.input into config.output and tag the run with the result.
 

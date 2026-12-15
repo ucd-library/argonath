@@ -3,7 +3,12 @@ execution:
     broker: pyamqp://guest:guest@rabbitmq:5672//
     backend: rpc://
     config_source:
-      worker_concurrency: 5
+      # Ops without a dagster-celery/queue tag go to the compute-worker pool;
+      # LLM ops are tagged onto llm-worker (see lib.utils.LLM_OP_TAGS).
+      task_default_queue: compute-worker
+      # Each worker runs one task at a time; a pool's size is its worker
+      # replica count (docker compose --scale / k8s replicas).
+      worker_concurrency: 1
       worker_prefetch_multiplier: 1
 
       worker_redirect_stdouts: false
