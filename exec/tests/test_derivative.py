@@ -319,3 +319,92 @@ def test_write_rejects_local_true_mixed_with_cask_params(tmp_path):
 def test_write_rejects_missing_cask_params_when_no_path(fake_fs):
     with pytest.raises(ValueError, match="type/collection/rel_path"):
         derivative.write(data=b"bytes")
+
+
+# --- gold mirror -------------------------------------------------------------
+
+# real mirror, captured before conftest stubs it
+REAL_MIRROR_TO_GOLD = derivative.mirror_to_gold
+
+SILVER_THUMB = "cask:/silver/digital-collections/ucd-photos/latest/item-1/derivatives/thumb-256.jpg"
+GOLD_THUMB = "cask:/gold/digital-dev/collections/ucd-photos/item-1/derivatives/thumb-256.jpg"
+
+
+@pytest.fixture
+def real_mirror(monkeypatch, fake_fs):
+    """Use the real mirror_to_gold, recording fs.copy calls."""
+    fake_fs["copy_calls"] = []
+    monkeypatch.setattr(derivative, "mirror_to_gold", REAL_MIRROR_TO_GOLD)
+    monkeypatch.setattr(fs, "copy", lambda path, dest, opts={}: fake_fs["copy_calls"].append((path, dest, opts)))
+    monkeypatch.setitem(derivative.CONFIG, "derivative", {"gold_mirror_app": None})
+    monkeypatch.setitem(derivative.CONFIG["showcase"], "gold_project", "digital-dev")
+    return fake_fs
+
+
+def test_silver_to_gold_path_maps_cask_and_plain_paths():
+    assert derivative.silver_to_gold_path(SILVER_THUMB, {"app": "digital-dev"}) == GOLD_THUMB
+    assert derivative.silver_to_gold_path(
+        "/silver/g/c/2026-01-01/a/b.jpg", {"app": "digital-prod"}
+    ) == "/gold/digital-prod/collections/c/a/b.jpg"
+
+
+@pytest.mark.parametrize("path", [
+    "cask:/gold/digital-dev/collections/c/a.jpg",
+    "cask:/silver/g/c/latest",
+    "cask:/silver/g/c/latest/../x.jpg",
+])
+def test_silver_to_gold_path_rejects_non_silver_files(path):
+    with pytest.raises(ValueError):
+        derivative.silver_to_gold_path(path, {"app": "digital-dev"})
+
+
+def test_silver_to_gold_path_requires_app():
+    with pytest.raises(ValueError, match="app"):
+        derivative.silver_to_gold_path(SILVER_THUMB, {})
+
+
+def test_gold_mirror_app_order(monkeypatch):
+    monkeypatch.setitem(derivative.CONFIG, "derivative", {"gold_mirror_app": None})
+    monkeypatch.setitem(derivative.CONFIG["showcase"], "gold_project", "digital-dev")
+    assert derivative.gold_mirror_app() == "digital-dev"
+    monkeypatch.setitem(derivative.CONFIG, "derivative", {"gold_mirror_app": "digital-prod"})
+    assert derivative.gold_mirror_app() == "digital-prod"
+    assert derivative.gold_mirror_app({"gold_mirror_app": "other"}) == "other"
+    assert derivative.gold_mirror_app({"gold_mirror_app": ""}) is None
+    monkeypatch.setitem(derivative.CONFIG, "derivative", {"gold_mirror_app": ""})
+    assert derivative.gold_mirror_app() is None
+
+
+def test_write_cask_mirrors_latest_silver_to_gold(real_mirror):
+    real_mirror["existing"].add("cask:/bronze/a.tiff")
+    result = derivative.write_cask(
+        type="silver", collection="ucd-photos", rel_path="item-1/derivatives/thumb-256.jpg",
+        data=b"jpeg", source_files=["cask:/bronze/a.tiff"], opts={"group": "digital-collections"},
+    )
+    assert result["gold_path"] == GOLD_THUMB
+    assert real_mirror["copy_calls"] == [(SILVER_THUMB, GOLD_THUMB, {"replace": True})]
+
+
+@pytest.mark.parametrize("type_, rel_path, opts", [
+    ("silver", "item-1/thumb.jpg", {"group": "digital-collections", "time": "2026-07-22"}),
+    ("silver", "item-1/item.jsonld.json", {"group": "digital-collections"}),
+    ("silver", "item-1/derivatives/manifest.json", {"group": "digital-collections"}),
+    ("silver", "item-1/thumb.jpg", {"group": "digital-collections", "gold_mirror_app": ""}),
+    ("gold", "item-1/thumb.jpg", {"app": "digital-dev"}),
+    ("workspace", "item-1/thumb.jpg", {"group": "someone"}),
+])
+def test_write_cask_skips_mirror(real_mirror, type_, rel_path, opts):
+    real_mirror["existing"].add("cask:/bronze/a.tiff")
+    result = derivative.write_cask(
+        type=type_, collection="ucd-photos", rel_path=rel_path,
+        data=b"x", source_files=["cask:/bronze/a.tiff"], opts=opts,
+    )
+    assert result["gold_path"] is None
+    assert real_mirror["copy_calls"] == []
+
+
+def test_mirror_to_gold_only_missing_skips_existing_copy(real_mirror):
+    real_mirror["existing"].add(GOLD_THUMB)
+    assert derivative.mirror_to_gold(SILVER_THUMB, {"only_missing": True}) is None
+    assert real_mirror["copy_calls"] == []
+    assert derivative.mirror_to_gold(SILVER_THUMB) == GOLD_THUMB

@@ -239,6 +239,63 @@ def _silver_item_dirs(group, name):
     return [item_output_dirs(folder)[0] for folder in folders]
 
 
+def _list_files(path):
+    """Every file path under a CaskFS directory, recursively.
+
+    :param str path: fs-compatible directory path.
+    :returns: fs-compatible ('cask:/...') file paths.
+    :rtype: list[str]
+    """
+    paths = []
+    for entry in fs.ls(path):
+        if entry.kind == "directory":
+            paths += _list_files(f"cask:{entry.path}")
+        else:
+            paths.append(f"cask:{entry.path}")
+    return paths
+
+
+def promote_derivatives(key, opts={}):
+    """Copy a collection's existing silver derivatives into their gold mirror.
+
+    Backfill for derivatives written before mirroring; new writes mirror themselves.
+    Manifests and '.jsonld.json' files are skipped, and re-runs are safe.
+
+    :param str key: Collection key, [bronze/]<group>/<collection>.
+    :param dict opts: 'project' (gold app, see item_record._project()), 'item' (str,
+        optional — only silver item dirs ending with this path), 'dry_run' (bool).
+    :returns: {"copied": int, "skipped": int, "dirs": int, "dryRun": bool}.
+    :rtype: dict
+    """
+    group, name = collection_record.parse_key(key)
+    mirror_opts = {"gold_mirror_app": item_record._project(opts)}
+    result = {"copied": 0, "skipped": 0, "dirs": 0, "dryRun": bool(opts.get("dry_run"))}
+    item = (opts.get("item") or "").strip("/")
+    for silver in _silver_item_dirs(group, name):
+        if item and not silver.rstrip("/").endswith("/" + item):
+            continue
+        try:
+            files = _list_files(silver)
+        except FileNotFoundError:
+            continue
+        result["dirs"] += 1
+        for path in files:
+            if path.endswith("/manifest.json") or path.endswith(".jsonld.json"):
+                result["skipped"] += 1
+                continue
+            if opts.get("dry_run"):
+                result["copied"] += 1
+            elif derivative.mirror_to_gold(path, mirror_opts):
+                result["copied"] += 1
+            else:
+                result["skipped"] += 1
+    utils.log(
+        f"{key}: {'would copy' if opts.get('dry_run') else 'copied'} {result['copied']} file(s) "
+        f"from {result['dirs']} silver folder(s) to gold, skipped {result['skipped']}"
+    )
+    return result
+
+
 def remove_collection_silver(key, opts={}):
     """Deletes the website derivatives (SILVER_WEBSITE_DIRS) of every item in
     a collection, found via bronze or, if bronze is gone, by walking silver.

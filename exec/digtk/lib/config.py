@@ -184,6 +184,8 @@ CAPTIONS_TIMEOUT_FACTOR_ENV = "DIGTK_CAPTIONS_TIMEOUT_FACTOR"
 IGNORED_FILES_ENV = "DIGTK_IGNORED_FILES"
 
 SHOWCASE_GOLD_PROJECT_ENV = "DIGTK_SHOWCASE_GOLD_PROJECT"
+# Gold app silver derivatives mirror into; empty disables
+DERIVATIVE_GOLD_MIRROR_APP_ENV = "DIGTK_GOLD_MIRROR_APP"
 SHOWCASE_ES_HOST_ENV = "SHOWCASE_ES_HOST"
 SHOWCASE_ES_INDEX_ENV = "SHOWCASE_ES_INDEX"
 SHOWCASE_ES_PAGE_SEARCH_INDEX_ENV = "SHOWCASE_ES_PAGE_SEARCH_INDEX"
@@ -311,6 +313,7 @@ SETTINGS = [
     {"dotpath": "captions.timeout_factor", "env": CAPTIONS_TIMEOUT_FACTOR_ENV, "cast": float, "secret": False},
     {"dotpath": "items.ignored_files", "env": IGNORED_FILES_ENV, "cast": str, "secret": False},
     {"dotpath": "showcase.gold_project", "env": SHOWCASE_GOLD_PROJECT_ENV, "cast": str, "secret": False},
+    {"dotpath": "derivative.gold_mirror_app", "env": DERIVATIVE_GOLD_MIRROR_APP_ENV, "cast": str, "secret": False},
     {"dotpath": "showcase.es_host", "env": SHOWCASE_ES_HOST_ENV, "cast": str, "secret": False},
     {"dotpath": "showcase.es_index", "env": SHOWCASE_ES_INDEX_ENV, "cast": str, "secret": False},
     {"dotpath": "showcase.es_page_search_index", "env": SHOWCASE_ES_PAGE_SEARCH_INDEX_ENV, "cast": str, "secret": False},
@@ -603,6 +606,10 @@ CONFIG = {
         "waveform_height": _env(AUDIO_WAVEFORM_HEIGHT_ENV, 256, int),
         "waveform_color": _env(AUDIO_WAVEFORM_COLOR_ENV, "0x3b82f6"),
         "timeout_s": _env(AUDIO_TIMEOUT_S_ENV, 600.0, float),
+    },
+    "derivative": {
+        # None falls back to showcase.gold_project
+        "gold_mirror_app": _env(DERIVATIVE_GOLD_MIRROR_APP_ENV, None),
     },
     "items": {
         # Comma-separated, case-insensitive filename globs
