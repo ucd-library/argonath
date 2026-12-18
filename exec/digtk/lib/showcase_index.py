@@ -169,21 +169,38 @@ def _full_types(*type_values):
     return types
 
 
-def _cask_url(cask_uri):
-    """A "cask://silver/..." reference URI as its CaskFS API download URL.
+def _public_cask_path(cask_uri):
+    """A "cask://" reference's servable CaskFS path, without the leading slash.
+
+    Silver refs map to their gold mirror, the only tree the website serves.
+    Other refs, or any ref when mirroring is off, pass through unchanged.
 
     :param str cask_uri: e.g. "cask://silver/g/c/latest/item/ocr/ocr.djvu".
-    :returns: e.g. "/cask/api/fs/silver/g/c/latest/item/ocr/ocr.djvu".
+    :returns: e.g. "gold/digital-dev/collections/c/item/ocr/ocr.djvu".
     :rtype: str
     """
-    return CASK_API_PREFIX + cask_uri.removeprefix("cask://")
+    path = cask_uri.removeprefix("cask://")
+    app = derivative.gold_mirror_app()
+    if app and path.startswith("silver/"):
+        path = derivative.silver_to_gold_path("/" + path, {"app": app}).lstrip("/")
+    return path
+
+
+def _cask_url(cask_uri):
+    """A "cask://" reference URI as its public CaskFS API download URL.
+
+    :param str cask_uri: e.g. "cask://silver/g/c/latest/item/ocr/ocr.djvu".
+    :returns: e.g. "/cask/api/fs/gold/digital-dev/collections/c/item/ocr/ocr.djvu".
+    :rtype: str
+    """
+    return CASK_API_PREFIX + _public_cask_path(cask_uri)
 
 
 def _file_size(url, sizes):
     """A servable CaskFS API url's file size, from a listing of its directory.
     Listings are cached in sizes, so each directory is listed once per build.
 
-    :param str url: e.g. "/cask/api/fs/silver/g/c/latest/item/large.jpg".
+    :param str url: e.g. "/cask/api/fs/gold/digital-dev/collections/c/item/large.jpg".
     :param dict sizes: Per-build cache of {directory: {filename: size}}.
     :returns: Size in bytes, or None if unknown.
     :rtype: int|None
@@ -878,7 +895,7 @@ def _tiled_iiif_url_for_filename(location, filename, manifest=None):
     if not tiled:
         return None
 
-    tiled_path = tiled["url"].removeprefix("cask://")
+    tiled_path = _public_cask_path(tiled["url"])
     return "/iiif/" + urllib.parse.quote(tiled_path)
 
 

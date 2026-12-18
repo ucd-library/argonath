@@ -156,6 +156,22 @@ def unpublish_collection(
         utils.error(str(e))
 
 
+@app.command("promote-derivatives")
+def promote_derivatives(
+    key: Annotated[str, typer.Argument(help="Collection key: [bronze/]<group>/<collection>.")],
+    project: ShowcaseGoldProjectOption = CONFIG["showcase"]["gold_project"],
+    item: Annotated[str, typer.Option("--item", help="Only this item path, e.g. tree/foo.")] = "",
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Report what would be copied.")] = False,
+):
+    """Copy the collection's existing silver derivatives into gold, which the
+    website serves. New derivative writes do this themselves. Reindex afterwards."""
+    try:
+        opts = {"project": project, "item": item, "dry_run": dry_run}
+        utils.result({"status": "success", **collection_index.promote_derivatives(key, opts)})
+    except _ERRORS as e:
+        utils.error(str(e))
+
+
 @app.command("clean-item")
 def clean_item(
     folders: Annotated[List[str], typer.Argument(help="Bronze item folder(s) no longer in bronze.")],

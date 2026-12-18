@@ -249,7 +249,22 @@ def publish(item, subdir, local_outputs, command, params, *, type="silver", type
             opts={**opts.get("manifest_opts", {}), **type_opts},
         )
     dest_dir = derivative_dir(item, subdir, type=type, type_opts=type_opts)
+    if type == "silver":
+        _mirror_kept_outputs(dest_dir, opts.get("kept_outputs", []), type_opts)
     return {"dir": dest_dir, "outputs": outputs, "manifest": manifest}
+
+
+def _mirror_kept_outputs(dest_dir, kept_outputs, type_opts):
+    """Mirror skipped outputs to gold when their gold copy is missing.
+
+    Fills gaps left by runs from before gold mirroring existed.
+
+    :param str dest_dir: Silver process directory ('cask:/...').
+    :param list kept_outputs: (filename, source_bronze_path) pairs.
+    :param dict type_opts: Forwarded to derivative.mirror_to_gold() (e.g. 'gold_mirror_app').
+    """
+    for filename, _ in kept_outputs:
+        derivative.mirror_to_gold(f"{dest_dir}/{filename}", {**type_opts, "only_missing": True})
 
 
 def existing_outputs(item, subdir, opts={}):
