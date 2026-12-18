@@ -334,6 +334,23 @@ def test_publish_lists_kept_outputs_without_rewriting_them(fake_derivative, tmp_
     assert json.loads(fake_derivative[1]["data"])["outputs"] == ["tiled.tif", "small.jpg"]
 
 
+def test_publish_mirrors_kept_outputs_only_when_missing(fake_derivative, no_gold_mirror, tmp_path):
+    local_path = tmp_path / "tiled.tif"
+    local_path.write_bytes(b"data")
+    bronze = "cask:/bronze/g/c/latest/item/photo.tiff"
+
+    pipeline.publish(
+        ITEM, "derivatives", [("tiled.tif", str(local_path), bronze)],
+        command=["digtk", "image", "derivatives", ARK], params={},
+        opts={"kept_outputs": [("small.jpg", bronze)]},
+    )
+
+    assert no_gold_mirror == [(
+        "cask:/silver/g/c/latest/item/derivatives/small.jpg",
+        {"group": "g", "time": "latest", "only_missing": True},
+    )]
+
+
 # --- skipping already-published outputs -------------------------------------------
 
 DERIVATIVES_DIR = "cask:/silver/g/c/latest/item/derivatives"

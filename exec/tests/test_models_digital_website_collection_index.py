@@ -540,3 +540,27 @@ def test_gold_item_folders_without_a_gold_collection(monkeypatch):
     monkeypatch.setattr(collection_index.fs, "ls", missing)
 
     assert collection_index.gold_item_folders(KEY) == []
+
+
+def test_promote_derivatives_mirrors_every_silver_file(silver, no_gold_mirror, monkeypatch):
+    item = "/silver/g/c/latest/tree/a"
+    silver["tree"][f"cask:{item}/ocr"].append(_Entry("manifest.json", f"{item}/ocr/manifest.json", "file"))
+    # stub returns None, so count copies here
+    monkeypatch.setattr(
+        collection_index.derivative, "mirror_to_gold",
+        lambda path, opts={}: no_gold_mirror.append((path, opts)) or path,
+    )
+
+    result = collection_index.promote_derivatives("bronze/g/c", {"project": "digital-prod"})
+
+    assert sorted(p for p, _ in no_gold_mirror) == sorted(f"cask:{item}/{f}" for f in [
+        "public-frontend-derivatives/a.jpg", "ocr/ocr.djvu", "text/transcript.txt", "doc/ocr/p.djvu",
+    ])
+    assert all(opts == {"gold_mirror_app": "digital-prod"} for _, opts in no_gold_mirror)
+    assert (result["copied"], result["skipped"], result["dirs"]) == (4, 1, 1)
+
+
+def test_promote_derivatives_dry_run_copies_nothing(silver, no_gold_mirror):
+    result = collection_index.promote_derivatives("bronze/g/c", {"dry_run": True})
+    assert no_gold_mirror == []
+    assert result["copied"] == 4 and result["dryRun"] is True

@@ -81,7 +81,7 @@ def test_tiled_url_reads_the_top_level_tiled_entry(manifest):
     url = showcase_index._tiled_iiif_url_for_filename(ITEM, "photo.tiff")
 
     assert url == (
-        "/iiif/silver/g/c/latest/item/public-frontend-derivatives"
+        "/iiif/gold/digital-dev/collections/c/item/public-frontend-derivatives"
         "/images/photo.tiff/images/tiled.tif"
     )
 
@@ -175,7 +175,7 @@ def test_client_media_points_images_at_the_cask_api():
     client_media = showcase_index._build_client_media(ITEM, media)
 
     assert client_media["images"]["medium"] == {
-        "url": "/cask/api/fs/silver/g/c/latest/item/public-frontend-derivatives/images/photo.tiff/images/medium.jpg",
+        "url": "/cask/api/fs/gold/digital-dev/collections/c/item/public-frontend-derivatives/images/photo.tiff/images/medium.jpg",
         "size": {"width": "512", "height": "1024"},
     }
     assert set(client_media["images"]) == {"small", "medium", "large"}
@@ -200,7 +200,7 @@ def test_client_media_adds_the_pages_ocr_layer_for_bookreader(manifest):
     images = showcase_index._build_client_media(ITEM, media, "photo.tiff")["images"]
 
     assert images["ocr"] == {
-        "url": "/cask/api/fs/silver/g/c/latest/item/ocr/photo-ocr.djvu",
+        "url": "/cask/api/fs/gold/digital-dev/collections/c/item/ocr/photo-ocr.djvu",
         "size": {"width": "1024", "height": "1325"},
         "imageSize": "large",
     }
@@ -218,7 +218,7 @@ def test_client_media_nests_the_tiled_iiif_url_under_images(manifest):
     assert "tiled" not in client_media
     assert client_media["images"]["tiled"] == {
         "iiif": (
-            "/iiif/silver/g/c/latest/item/public-frontend-derivatives"
+            "/iiif/gold/digital-dev/collections/c/item/public-frontend-derivatives"
             "/images/photo.tiff/images/tiled.tif"
         ),
     }
@@ -233,7 +233,7 @@ def test_client_media_has_no_ocr_without_a_manifest_entry(manifest):
 # --- page search ----------------------------------------------------------------
 
 ITEM_ID = "https://digital.ucdavis.edu/item/ark:/87287/d7abc1234"
-DJVU_URL = "/cask/api/fs/silver/g/c/latest/item/ocr/page_001-ocr.djvu"
+DJVU_URL = "/cask/api/fs/gold/digital-dev/collections/c/item/ocr/page_001-ocr.djvu"
 
 
 GOLD_PAGE_ID = f"{ITEM_ID}#imagelist/page_001.tif"
@@ -266,13 +266,13 @@ def test_with_page_size_keeps_existing_dimensions():
     assert showcase_index._with_page_size(xml_in, {"width": "1024", "height": "1325"}) == xml_in
 
 
-def test_build_page_documents_reads_each_pages_djvu_from_silver(monkeypatch):
+def test_build_page_documents_reads_each_pages_djvu_from_gold(monkeypatch):
     seen = []
     monkeypatch.setattr(showcase_index.fs, "read", lambda path: seen.append(path) or b"<OBJECT><HIDDENTEXT/></OBJECT>")
 
     pages = showcase_index.build_page_documents(_image_list_document())
 
-    assert seen == ["cask:/silver/g/c/latest/item/ocr/page_001-ocr.djvu"]
+    assert seen == ["cask:/gold/digital-dev/collections/c/item/ocr/page_001-ocr.djvu"]
     assert pages == [{
         "@id": ITEM_ID,
         "@graph": [{
@@ -431,9 +431,9 @@ def test_build_document_gives_audio_image_and_pdf_each_a_node(item_files):
     audio = nodes[f"{item}/talk.mp3"]
     assert audio["@type"] == ["http://schema.org/AudioObject"] and audio["fileFormatSimple"] == "audio"
     audio_media = media[audio["@id"]]
-    assert audio_media["audio"]["url"] == "/cask/api/fs/silver/g/c/latest/item/public-frontend-derivatives/talk.mp3/converted.mp3"
+    assert audio_media["audio"]["url"] == "/cask/api/fs/gold/digital-dev/collections/c/item/public-frontend-derivatives/talk.mp3/converted.mp3"
     assert audio_media["download"] == [{"url": f"{ORIGINAL_URL}/talk.mp3", "label": "mp3"}]
-    assert audio["caption"] == [{"@id": "/cask/api/fs/silver/g/c/latest/item/captions/output-en.vtt", "language": "en"}]
+    assert audio["caption"] == [{"@id": "/cask/api/fs/gold/digital-dev/collections/c/item/captions/output-en.vtt", "language": "en"}]
 
     image = nodes[f"{item}/logo.jpg"]
     assert image["@type"] == ["http://schema.org/ImageObject"] and image["fileFormatSimple"] == "image"
@@ -447,9 +447,9 @@ def test_build_document_gives_audio_image_and_pdf_each_a_node(item_files):
     pdf_media = media[f"{GOLD}#media/doc.pdf"]
     assert pdf_media["pages"] == [{
         "page": 1, "@id": f"{item}/doc.pdf:0",
-        "large": {"url": "/cask/api/fs/silver/g/c/latest/item/public-frontend-derivatives/doc.pdf/images/1/large.jpg",
+        "large": {"url": "/cask/api/fs/gold/digital-dev/collections/c/item/public-frontend-derivatives/doc.pdf/images/1/large.jpg",
                   "size": {"width": "1024", "height": "1325"}},
-        "ocr": {"url": "/cask/api/fs/silver/g/c/latest/item/doc/ocr/page-000/ocr.djvu",
+        "ocr": {"url": "/cask/api/fs/gold/digital-dev/collections/c/item/doc/ocr/page-000/ocr.djvu",
                 "size": {"width": "1024", "height": "1325"}, "imageSize": "large"},
     }]
     assert pdf_media["images"] == {"large": pdf_media["pages"][0]["large"]}
@@ -477,10 +477,10 @@ def test_build_document_puts_video_first_with_its_stream_and_captions(item_files
     assert video["@type"] == ["http://schema.org/VideoObject"]
     assert (video["fileFormat"], video["fileFormatSimple"]) == ("video/mp4", "video")
     assert document["clientMedia"][video_id] == {
-        "streamingVideo": {"manifest": "/cask/api/fs/silver/g/c/latest/item/public-frontend-derivatives/movie.mp4/streaming/playlist.m3u8"},
+        "streamingVideo": {"manifest": "/cask/api/fs/gold/digital-dev/collections/c/item/public-frontend-derivatives/movie.mp4/streaming/playlist.m3u8"},
         "download": [{"url": f"{ORIGINAL_URL}/movie.mp4", "label": "mp4"}],
     }
-    assert video["caption"] == [{"@id": "/cask/api/fs/silver/g/c/latest/item/captions/movie-en.vtt", "language": "en"}]
+    assert video["caption"] == [{"@id": "/cask/api/fs/gold/digital-dev/collections/c/item/captions/movie-en.vtt", "language": "en"}]
     assert document["displayImage"]["@id"] == f"{GOLD}#media/poster.jpg"
 
 

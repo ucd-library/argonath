@@ -25,8 +25,12 @@ records lineage; write_local() does neither).
 All functions here take keyword-only arguments.
 """
 from digtk.lib import fs
+from digtk.lib.config import CONFIG
 
 TYPES = ("silver", "gold", "workspace")
+
+# Never mirrored; would shadow gold records/manifests
+_NO_MIRROR_SUFFIXES = (".jsonld.json", "/manifest.json")
 
 # Gold app folder holding collection imports
 GOLD_COLLECTIONS_DIR = "collections"
@@ -57,6 +61,72 @@ def gold_collection_dir(*, app, collection):
     :rtype: str
     """
     return f"/gold/{app}/{GOLD_COLLECTIONS_DIR}/{collection}"
+
+
+def silver_to_gold_path(path, opts={}):
+    """Map a silver path to its gold mirror path for one app.
+
+    Silver's [group] and [time] segments are dropped; collection and the rest are kept.
+    The result keeps the input's 'cask:' prefix, if any.
+
+    :param str path: e.g. 'cask:/silver/g/haeger/latest/tree/a/ocr/ocr.djvu' or '/silver/...'.
+    :param dict opts: 'app' (str, required) — gold app, e.g. 'digital-dev'.
+    :returns: e.g. 'cask:/gold/digital-dev/collections/haeger/tree/a/ocr/ocr.djvu'.
+    :rtype: str
+    :raises ValueError: If `path` isn't a silver file path or opts['app'] is missing.
+    """
+    app = opts.get("app")
+    if not app:
+        raise ValueError("opts['app'] is required")
+    prefix = "cask:" if path.startswith("cask:/") else ""
+    parts = path[len(prefix):].strip("/").split("/")
+    # silver/<group>/<collection>/<time>/<rel...>
+    if len(parts) < 5 or parts[0] != "silver" or ".." in parts:
+        raise ValueError(f"not a silver file path: {path!r}")
+    collection, rel = parts[2], "/".join(parts[4:])
+    return f"{prefix}{gold_collection_dir(app=app, collection=collection)}/{rel}"
+
+
+def gold_mirror_app(opts={}):
+    """The gold app silver derivatives mirror into, or None when mirroring is off.
+
+    Order: opts['gold_mirror_app'], then CONFIG derivative.gold_mirror_app, then
+    showcase.gold_project. An empty string at either of the first two turns mirroring off.
+
+    :param dict opts: 'gold_mirror_app' (str, optional).
+    :returns: App name, or None.
+    :rtype: str|None
+    """
+    app = opts.get("gold_mirror_app")
+    if app is None:
+        app = CONFIG.get("derivative", {}).get("gold_mirror_app")
+    if app is None:
+        app = CONFIG.get("showcase", {}).get("gold_project")
+    return app or None
+
+
+def mirror_to_gold(silver_path, opts={}):
+    """Copy a silver file to its gold mirror (server-side, shared blob).
+
+    Skips non-'latest' silver times, manifest.json and '.jsonld.json' files, and disabled mirroring.
+
+    :param str silver_path: 'cask:/silver/...' file path.
+    :param dict opts: 'gold_mirror_app' — see gold_mirror_app(). 'only_missing' (bool,
+        default False — skip when the gold copy already exists).
+    :returns: The gold 'cask:/' path copied to, or None if skipped.
+    :rtype: str|None
+    """
+    app = gold_mirror_app(opts)
+    if not app or silver_path.endswith(_NO_MIRROR_SUFFIXES):
+        return None
+    parts = silver_path.removeprefix("cask:").strip("/").split("/")
+    if len(parts) < 5 or parts[0] != "silver" or parts[3] != "latest":
+        return None
+    gold_path = silver_to_gold_path(silver_path, {"app": app})
+    if opts.get("only_missing") and fs.exists(gold_path):
+        return None
+    fs.copy(silver_path, gold_path, {"replace": True})
+    return gold_path
 
 
 def dest_path(*, type, collection, rel_path, opts={}):
@@ -135,9 +205,11 @@ def write_cask(*, type, collection, rel_path, data, source_files, opts={}):
         to schema:source if omitted). 'link_metadata' (str, optional — forwarded as
         'metadata' on every source link; CaskFS stores this as an opaque, unqueried text
         field — see caskfs's docs/structural-metadata.md — so pass a json.dumps()-encoded
-        string for structured content, not a dict).
-    :returns: dict with 'path' (the cask:/ destination written) and 'links' (the
-        derivative_link record per source file, in `source_files` order).
+        string for structured content, not a dict). 'gold_mirror_app' — see
+        gold_mirror_app(); silver writes are also copied to gold (see mirror_to_gold()).
+    :returns: dict with 'path' (the cask:/ destination written), 'links' (the
+        derivative_link record per source file, in `source_files` order) and
+        'gold_path' (the gold mirror copy, or None).
     :rtype: dict
     :raises ValueError: If `data` is None, `source_files` is empty/missing, any entry
         in `source_files` isn't a 'cask:/' path, the destination lists itself as one
@@ -177,7 +249,9 @@ def write_cask(*, type, collection, rel_path, data, source_files, opts={}):
         link_opts["metadata"] = opts["link_metadata"]
     links = [fs.add_derivative_link(dest_cask, source, link_opts) for source in source_files]
 
-    return {"path": dest_cask, "links": links}
+    gold_path = mirror_to_gold(dest_cask, opts) if type == "silver" else None
+
+    return {"path": dest_cask, "links": links, "gold_path": gold_path}
 
 
 def write_local(*, path, data):
